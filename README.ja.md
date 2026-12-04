@@ -27,7 +27,7 @@ go run ./examples/review -bin ./branches -store .branches \
   -test 'test "$(cat answer)" = 42' 'echo 41 > answer' 'echo 42 > answer'
 ```
 
-外部のGoモジュールでは `go get github.com/bati668/branches/client@main` で取り込めます。`Client.Fork` で候補を作り、`Client.Review` のコールバックから編集とテストを順に実行します。すべてのコマンドが成功し、コールバックが `nil` を返すと、確定した世代のreceiptを受け取れます。`Client.Adopt` にその値を渡すと、親と候補の世代を再検査して採用します。人の承認を待つ場合は `client.Review` をJSONで保存できます。
+外部のGoモジュールでは `go get github.com/bati668/branches/client@main` で取り込めます。`Client.Fork` で候補を作り、`Client.Review` のコールバックから編集とテストを順に実行します。`Session.Exec` で修正を適用し、`Session.Trial` でテストすると、テストが書き換えたファイルやプロセスの状態は復元されます。テストの終了コードは `*client.CommandError` で判別できます。このエラーをコールバックから返すと修正を破棄し、処理して次の試行に進むこともできます。確定した世代のreceiptを `Client.Adopt` に渡すと、親と候補の世代を再検査して採用します。人の承認を待つ場合は `client.Review` をJSONで保存できます。
 
 アプリ側は標準ライブラリだけで動作し、CGOを無効にしてビルドできます。実行ホストにはBranchesのCLIとQEMUが必要です。`ErrCommitUnconfirmed` が返った場合、確定したかどうかを応答から判断できません。同じ変更を再実行する前に枝の状態を確認してください。[実行可能なサンプル](examples/review/main.go)／[Go API](client)
 
@@ -47,11 +47,29 @@ review=$(jq -er 'select(.event == "committed").receipt' trial.ndjson)
 ./branches adopt main trial --at "$review"
 ```
 
-`cat` の応答は `{"event":"result","status":0,"output_b64":"NDI="}` です。標準出力と標準エラーを合わせたバイト列をBase64で返します。この時点で別のクライアントが枝を読むと、開始前の状態が見えます。`commit` に成功すると、新しい世代を示す `committed` とreceiptが返ります。コマンドの失敗、明示的な `abort`、確定前の入力切断、または同じ枝への書き込み競合が起きると、今回の変更は破棄されます。`commit` を送った後に接続を失った場合は、応答を受け取れなくても確定している可能性があります。
+`cat` の応答は `{"event":"result","status":0,"output_b64":"NDI="}` です。標準出力と標準エラーを合わせたバイト列をBase64で返します。この時点で別のクライアントが枝を読むと、開始前の状態が見えます。`commit` に成功すると、新しい世代を示す `committed` とreceiptが返ります。`exec` の失敗、明示的な `abort`、確定前の入力切断、または同じ枝への書き込み競合が起きると、今回の変更は破棄されます。`commit` を送った後に接続を失った場合は、応答を受け取れなくても確定している可能性があります。
 
-実行枠を使うのは最初の `exec` からセッション終了までです。人の承認など長い待ち時間に入る前に確定すれば、その間はVMを解放できます。`--timeout SECONDS` はサブコマンドの前に置きます。入力や出力の待機、VMとの通信に適用し、既定値は60秒です。
+実行枠を使うのは最初の `exec` または `trial` からセッション終了までです。人の承認など長い待ち時間に入る前に確定または取り消せば、その間はVMを解放できます。`--timeout SECONDS` はサブコマンドの前に置きます。入力や出力の待機、VMとの通信に適用し、既定値は60秒です。
 
 Apple SiliconとQEMU TCGで同じプロセスに4回問い合わせた20組の計測では、毎回確定した場合の中央値は1,199.53 ms、最後に一度確定した場合は383.59 msでした。セッション内の初回応答は中央値228.10 ms、2回目以降は24.89 msでした。[計測条件と全分位点](RESEARCH.md)
+
+### 同じ状態から複数のテストを実行する
+
+テストが共通のファイルや常駐プロセスを書き換える場合は、`trial` で各テストを実行できます。次の例では初回のテストがファイルを削除して終了コード7を返します。2回目のテストは `prepared` を読み、最後の `commit` は準備したファイルを保存します。
+
+```sh
+./branches fork main checks
+./branches session checks <<'JSON'
+{"op":"exec","command":"echo prepared > fixture"}
+{"op":"trial","command":"rm fixture; exit 7"}
+{"op":"trial","command":"cat fixture"}
+{"op":"commit"}
+JSON
+```
+
+試行の初期状態は枝の開始時点です。`exec` の後は、次の `trial` が実行直前の状態を保存します。各試行は結果を返す前にそこまで復元し、次の入力を待つ間はゲストのCPUを停止します。試行だけのセッションは `abort` で終了できます。確定するには `exec` の成功が必要です。[比較実験と検証](RESEARCH.md#2026-12-04--independent-trials-in-one-worker)
+
+Goアプリで試行結果だけを使う場合は、`Client.Evaluate` のコールバックから `Session.Trial` を呼びます。`Session.Exec` で共通の入力データを用意しておくこともできます。`Evaluate` が終了すると、準備した状態を含めてVMを破棄します。準備した変更を採用する場合は `Client.Review` を使います。
 
 ## ローカルで試す
 
@@ -131,7 +149,7 @@ Go移植前のApple Silicon上の1回の実測値を以下に示します。ARM6
 
 ## 形式検証
 
-セッションについては、成功したコマンドを何回続けても途中状態が公開されないこと、失敗や取り消しの後で確定できないことなどを証明しています。`BRANCHES_LEAN=1 go test -count=1 -v -run TestSessionConformance .` で、4つの状態と4つのイベントの全16通りをGoの実装と照合します。[セッションのLeanモデル](formal/Session.lean)／[照合と実VMのテスト](session_test.go)
+セッションについては、試行を何回挟んでも確定の可否が変わらないこと、失敗した `exec` や取り消しの後で確定できないことなどを証明しています。`BRANCHES_LEAN=1 go test -count=1 -v -run TestSessionConformance .` で、4つの状態と5つのイベントの全20通りをGoの実装と照合します。[セッションのLeanモデル](formal/Session.lean)／[照合と実VMのテスト](session_test.go)
 
 Lean 4.13.0で `BRANCHES_LEAN=1 go test -count=1 -v -run TestLeanConformance .` を実行すると、採用条件、選択したイメージの一致、古い候補・親の拒否、同じ親からの二重採用の排除、対象外の枝の保存を検査します。Leanモデルから生成した入力を実際のSQLite更新に渡し、成否と確定後の状態を照合します。VMの復元とプロセスの状態は別途実機で検査します。[Leanモデル](formal/Adopt.lean)／[実装との照合](store_test.go)
 

@@ -62,7 +62,7 @@ func apply(ctx context.Context, c client.Client, candidate string) error {
         if _, err := vm.Exec("printf 42 > answer"); err != nil {
             return err
         }
-        _, err := vm.Exec(`test "$(cat answer)" = 42`)
+        _, err := vm.Trial(`test "$(cat answer)" = 42`)
         return err
     })
     if err != nil {
@@ -73,7 +73,7 @@ func apply(ctx context.Context, c client.Client, candidate string) error {
 }
 ```
 
-Use `client.Client{Binary: "./branches", Store: ".branches"}` for a local build. `Exec` returns combined stdout and stderr as bytes. A nonzero guest status, a callback error or a callback panic discards tentative changes before commit. You can JSON-encode `client.Review` for a later approval and pass it back to `Adopt`, which checks both generations again. If `errors.Is(err, client.ErrCommitUnconfirmed)` after a review, the client sent or attempted commit and did not receive a usable receipt. Inspect the branch before deciding whether to execute the changes again. [Runnable client](examples/review/main.go) · [Public API](client)
+Use `client.Client{Binary: "./branches", Store: ".branches"}` for a local build. `Exec` keeps successful changes in the session. `Trial` runs a test and restores its baseline before returning output and a possible `*client.CommandError`. Returning that error vetoes the review. Handling a trial's guest error lets you try another input. An execution or restore error ends the session. You can JSON-encode `client.Review` for a later approval and pass it back to `Adopt`, which checks both generations again. If `errors.Is(err, client.ErrCommitUnconfirmed)` after a review, the client sent or attempted commit and did not receive a usable receipt. Inspect the branch before deciding whether to execute the changes again. [Runnable client](examples/review/main.go) · [Public API](client)
 
 ## Inspect, edit and test in one VM
 
@@ -91,9 +91,27 @@ review=$(jq -er 'select(.event == "committed").receipt' trial.ndjson)
 ./branches adopt main trial --at "$review"
 ```
 
-The `cat` request returns `{"event":"result","status":0,"output_b64":"NDI="}`. Decode `output_b64` to get the combined stdout and stderr bytes. Only `committed` carries a durable receipt. A nonzero command emits its result followed by `aborted` and exits with the command's status. Send `{"op":"abort"}` to discard voluntarily. Closing stdin before commit, malformed input, or a concurrent writer winning the commit leaves this session's changes unpublished. If the client disconnects after sending commit, the acknowledgement can be lost even when the write succeeds.
+The `cat` request returns `{"event":"result","status":0,"output_b64":"NDI="}`. Decode `output_b64` to get the combined stdout and stderr bytes. Only `committed` carries a durable receipt. A nonzero `exec` emits its result followed by `aborted` and exits with the command's status. Send `{"op":"abort"}` to discard voluntarily. Closing stdin before commit, malformed input, or a concurrent writer winning the commit leaves this session's changes unpublished. If the client disconnects after sending commit, the acknowledgement can be lost even when the write succeeds.
 
-The first `exec` acquires one execution slot and keeps it between results. Commit before a long model or human wait to release that slot. The global `--timeout SECONDS` bounds protocol waits and VM I/O (default 60 seconds). A dormant branch keeps its checkpoint without holding a worker.
+The first `exec` or `trial` acquires one execution slot and keeps it between results. Commit or abort before a long model or human wait to release that slot. The global `--timeout SECONDS` bounds protocol waits and VM I/O (default 60 seconds). A dormant branch keeps its checkpoint without holding a worker.
+
+### Run independent tests against a prepared workspace
+
+A test can modify a fixture or a long-running test server. Use `trial` to return its output and status, then run another test from the same saved guest state. This example commits the prepared file after two tests.
+
+```sh
+./branches fork main checks
+./branches session checks <<'JSON'
+{"op":"exec","command":"echo prepared > fixture"}
+{"op":"trial","command":"rm fixture; exit 7"}
+{"op":"trial","command":"cat fixture"}
+{"op":"commit"}
+JSON
+```
+
+The first trial reports status 7. The second returns `prepared\n`. Trials start from the entry checkpoint until an `exec` makes changes. The first trial after that edit captures a new baseline, and the VM pauses at that baseline between trials. A trial-only session can return any number of results and finish with `abort`. A commit requires a successful `exec`. Separate branches support concurrent candidates. [Benchmark and verification](RESEARCH.md#2026-12-04--independent-trials-in-one-worker)
+
+In Go, use `c.Evaluate(ctx, name, func(s *client.Session) error { ... })` to return results and discard the whole workspace when the callback finishes. An `s.Exec` can prepare a shared fixture for multiple `s.Trial` calls. Use `c.Review` when you want a generation receipt for the prepared edit.
 
 ## Try a fix from your own checkout
 
@@ -126,7 +144,7 @@ The demo guest includes BusyBox. Projects requiring additional compilers or inte
 ./branches session --wait 500ms candidate
 ```
 
-A pending request holds no VM or checkpoint copy. It records the branch generation when it requests a worker (on the first `exec` for a session). If a writer advances that generation or the branch name is recycled before execution, the request fails. The wait ends at the earlier of its budget and the VM deadline. Competing callers poll the host's locks independently, so arrival order can differ from execution order.
+A pending request holds no VM or checkpoint copy. It records the branch generation when it requests a worker (on the first `exec` or `trial` for a session). If a writer advances that generation or the branch name is recycled before execution, the request fails. The wait ends at the earlier of its budget and the VM deadline. Competing callers poll the host's locks independently, so arrival order can differ from execution order.
 
 Existing stores migrate on first open. Their existing branches retain their data. To adopt a child of an existing branch, fork a fresh candidate so the store can record its origin.
 

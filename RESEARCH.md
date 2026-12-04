@@ -1,5 +1,48 @@
 # Research log
 
+## 2026-12-04 · Independent trials in one worker
+
+**Question.** An evaluator has a running fixture and several possible inputs. Can it run them serially from the same saved process and filesystem state, receive each status and output, and still publish a prepared edit without the tests' side effects?
+
+QEMU can replace a named snapshot and restore guest RAM, devices and writable disk state. E2B documents creating sandboxes from a filesystem-and-memory snapshot. Branches uses QEMU's restore operation inside one already admitted worker. A trial can return a failed assertion to an agent, which can choose the next input without a new branch, CLI or worker. The independent unit here is a sequential command. Concurrent candidates still need separate branches. [QEMU snapshots](https://www.qemu.org/docs/master/system/images.html#vm-snapshots) · [E2B snapshots](https://docs.e2b.dev/sandbox/snapshots)
+
+**Execution.** An initial trial uses the entry checkpoint. The first trial after an edit stops the CPUs and saves a new baseline in the worker's private image. After each trial the worker stops, loads the baseline and returns the status and bytes. The CPUs stay paused until the next command, so background tasks cannot advance while the caller considers the result. A commit immediately after such a trial reuses the saved baseline and performs the existing image sync and SQLite compare-and-swap. A failed restoration ends the session before a result is delivered. These operations cover guest state. The caller's observations and external effects are outside the checkpoint.
+
+**Experiment.** A saved FIFO server holds 41 in process memory and the guest contains a file holding `base`. Eight inputs each verify the file, overwrite it and increment the server by a different delta. Every result must equal 41 plus its delta. One arm starts eight sessions, runs one command and aborts each. The other starts one session, runs eight trials and aborts once. Both arms return eight independent results. Order alternates by pair. The timer includes CLI entry, admission, image copying, VM lifecycle, replies and abort through exit. Outside the timer the harness checks that the head and image set match their entry values and finally restores the original counter. Each guest has one vCPU and 192 MiB of RAM. [Workload and tests](session_test.go)
+
+| Apple M1 Max, ARM64 TCG, QEMU 9.1.2 | Observations | p50 ms | p95 ms |
+| --- | ---: | ---: | ---: |
+| Eight fresh workers through exit | 8 | 1936.14 | 2083.06 |
+| Eight trials in one worker through exit | 8 | 1503.11 | 1543.18 |
+| CLI start through first trial result | 8 | 283.67 | 293.26 |
+| Subsequent trial request through restored result | 56 | 172.51 | 184.87 |
+| Final abort through exit | 8 | 6.97 | 7.54 |
+
+A second run on the same Mac measured 2107.19 ms for eight fresh workers and 1701.53 ms for eight trials at p50. Its supplemental workload applies an edit that advances the live counter to 42, then runs the same increment twice as a trial and commits. Both trial replies must be 50 and restoring the committed branch must produce 42. In eight samples, the first trial after the edit took 126.01 ms at p50 (144.38 ms at p95), the second took 188.49 ms (210.18 ms), and commit through exit took 12.54 ms (22.39 ms). The first two intervals include guest execution and restoration. The first also includes saving the private baseline. Their difference cannot isolate the cost of saving. The guest fixture lives in RAM. Disk-heavy applications and parallel batches were outside this experiment.
+
+The same two workloads ran on an Ubuntu 24.04 runner reporting Intel Xeon 6975P-C and QEMU 8.2.2 with KVM active. For the batch of eight independent inputs, keeping one worker reduced median time by 55%. After an edit, the first and second identical trial took 352 ms and 58 ms, respectively. For six batch samples the nearest-rank p95 is the slowest observation. These figures describe this run. [Recorded KVM job](https://github.com/bati668/branches/actions/runs/47278165543/job/144856899334)
+
+| Intel Xeon, amd64 KVM, QEMU 8.2.2 | Observations | p50 ms | p95 ms |
+| --- | ---: | ---: | ---: |
+| Eight fresh workers through exit | 6 | 1984.20 | 2991.82 |
+| Eight trials in one worker through exit | 6 | 885.48 | 1160.67 |
+| CLI start through first trial result | 6 | 275.22 | 492.37 |
+| Subsequent trial request through restored result | 42 | 70.25 | 134.91 |
+| Final abort through exit | 6 | 17.68 | 20.93 |
+| First trial after edit | 6 | 352.05 | 386.52 |
+| Identical trial from saved edit | 6 | 58.01 | 100.57 |
+| Commit after trial through exit | 6 | 14.88 | 19.96 |
+
+**Verification.** Lean proves that deleting every trial event from an arbitrary session trace preserves its final publication state. All 20 elementary transitions agree with Go. The public Go client also matches 60 commit and receipt traces with a failed trial inserted before each sequence. The real-VM test exercises a failed trial, two distinct prepared baselines, adoption, a trial-only commit refusal and a competing writer. A QMP failure test checks that a completed command's bytes are withheld on a restore error. In a disposable build that skipped the restore, the second trial saw `bad` and 49 instead of `base` and 41, and the lifecycle test failed. Lean covers the publication protocol. The VM tests check the behavior of the hypervisor and guest. [Lean model](formal/Session.lean) · [CLI and VM tests](session_test.go) · [Go client comparison](client/model_test.go)
+
+`Client.Evaluate` ends a successful callback with abort. Lean proves that an unpublished state followed by any sequence without commit and a final abort ends discarded. An independent protocol peer checks that the public API sends no commit with or without preparation. A real guest runs a preparation command and three trials, then verifies the original branch generation and checkpoint inventory. [SDK integration](client_integration_test.go)
+
+```sh
+BRANCHES_GUEST=.guest BRANCHES_TRIAL_PAIRS=8 \
+  go test -count=1 -v -run 'Test(SessionTrials|TrialLatency|TrialRestoreFailure)$' .
+BRANCHES_LEAN=1 go test -count=1 -v -run 'Test(Session|Review)Conformance' ./...
+```
+
 ## 2026-12-04 · Hardware-backed x86 checkpoints
 
 **Question.** Can a native x86 worker restore a live Linux process, produce independent candidates and adopt the tested checkpoint using the existing CLI and Go client? How much elapsed time does hardware acceleration save for a small tool call and for a CPU-bound call on the same runner?
