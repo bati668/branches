@@ -35,6 +35,9 @@ func TestMain(m *testing.M) {
 				if err := enc.Encode(map[string]any{"event": "result", "status": status, "output_b64": "AP8="}); err != nil {
 					os.Exit(1)
 				}
+			case "abort":
+				enc.Encode(map[string]string{"event": "aborted"})
+				os.Exit(0)
 			case "commit":
 				if err := os.WriteFile(filepath.Join(dir, "commit"), nil, 0600); err != nil {
 					os.Exit(1)
@@ -50,6 +53,33 @@ func TestMain(m *testing.M) {
 		}
 	}
 	os.Exit(m.Run())
+}
+
+func TestEvaluateDoesNotRequestCommit(t *testing.T) {
+	bin, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("BRANCHES_TEST_REVIEW_PEER", "1")
+	for _, edit := range []bool{false, true} {
+		dir := t.TempDir()
+		c := client.Client{Binary: bin, Store: dir}
+		err := c.Evaluate(context.Background(), "base", func(s *client.Session) error {
+			if edit {
+				if _, err := s.Exec("ok"); err != nil {
+					return err
+				}
+			}
+			_, err := s.Trial("ok")
+			return err
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := os.Stat(filepath.Join(dir, "commit")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatalf("unexpected commit request, stat error: %v", err)
+		}
+	}
 }
 
 func TestReviewConformance(t *testing.T) {

@@ -53,6 +53,24 @@ func TestGoClientReview(t *testing.T) {
 		t.Fatal(err)
 	}
 	old := h.call(t, 0, "head", "candidate").stdout
+	images := h.images(t)
+	if err := c.Evaluate(ctx, "candidate", func(s *client.Session) error {
+		if _, err := s.Exec(stepCommand(2)); err != nil {
+			return err
+		}
+		for range 3 {
+			out, err := s.Trial(stepCommand(5))
+			if err != nil || string(out) != "48\n" {
+				t.Fatalf("disposable trial: %q %v", out, err)
+			}
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if h.call(t, 0, "head", "candidate").stdout != old || h.images(t) != images {
+		t.Fatal("successful evaluation published a checkpoint")
+	}
 	veto := errors.New("unexpected test output")
 	var saved *client.Session
 	r, err := c.Review(ctx, "candidate", func(s *client.Session) error {

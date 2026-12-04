@@ -9,7 +9,7 @@ import (
 	"sync"
 )
 
-// CommandError is a failed guest command. Exec also returns the command's output.
+// CommandError is a failed guest command. Exec and Trial also return its output.
 type CommandError struct{ Status int }
 
 func (e *CommandError) Error() string {
@@ -20,7 +20,7 @@ func (e *CommandError) Error() string {
 // arrive. Re-executing the command may apply it twice.
 var ErrCommitUnconfirmed = errors.New("commit outcome unconfirmed")
 
-// Session is valid inside a Review callback. Exec and Trial run serially.
+// Session is valid inside a Review or Evaluate callback. Exec and Trial run serially.
 type Session struct {
 	mu          sync.Mutex
 	ctx         context.Context
@@ -56,7 +56,7 @@ func (s *Session) run(op, command string) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
-		return nil, errors.New("review session is closed")
+		return nil, errors.New("session is closed")
 	}
 	if s.failure != nil {
 		return nil, s.failure
@@ -93,7 +93,7 @@ func (s *Session) run(op, command string) ([]byte, error) {
 	return *reply.Output, nil
 }
 
-func (s *Session) finish(callbackErr error) (string, error) {
+func (s *Session) finish(callbackErr error, publish bool) (string, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.closed = true
@@ -109,13 +109,23 @@ func (s *Session) finish(callbackErr error) (string, error) {
 	if err := s.ctx.Err(); err != nil {
 		return "", err
 	}
-	if !s.ran {
+	if publish && !s.ran {
 		return "", errors.New("cannot commit an empty review")
 	}
-	err := s.enc.Encode(map[string]string{"op": "commit"})
+	op := "abort"
+	if publish {
+		op = "commit"
+	}
+	err := s.enc.Encode(map[string]string{"op": op})
 	var ack event
 	if err == nil {
 		err = s.dec.Decode(&ack)
+	}
+	if !publish {
+		if err == nil && (ack.Event != "aborted" || ack.Receipt != "" || ack.Output != nil || ack.Status != nil) {
+			err = errors.New("expected an aborted session")
+		}
+		return "", err
 	}
 	if err == nil && (ack.Event != "committed" || !validReceipt(ack.Receipt) || ack.Output != nil || ack.Status != nil) {
 		err = errors.New("expected a committed generation receipt")
@@ -130,12 +140,28 @@ func (s *Session) finish(callbackErr error) (string, error) {
 // its successful commands and returns their generation. A callback error or
 // panic before commit discards provisional work. The context bounds the CLI;
 // callback code doing other work must observe ctx itself.
-func (c Client) Review(ctx context.Context, name string, work func(*Session) error) (review Review, err error) {
+func (c Client) Review(ctx context.Context, name string, work func(*Session) error) (Review, error) {
+	receipt, err := c.session(ctx, name, work, true)
+	if err != nil {
+		return Review{}, err
+	}
+	return Review{Branch: name, Receipt: receipt}, nil
+}
+
+// Evaluate runs a callback in a disposable workspace. Exec can prepare a
+// fixture and Trial can evaluate many inputs. Even successful preparation is
+// discarded when the callback finishes. Evaluate returns after the CLI exits.
+func (c Client) Evaluate(ctx context.Context, name string, work func(*Session) error) error {
+	_, err := c.session(ctx, name, work, false)
+	return err
+}
+
+func (c Client) session(ctx context.Context, name string, work func(*Session) error, publish bool) (receipt string, err error) {
 	if work == nil {
-		return Review{}, errors.New("review requires a callback")
+		return "", errors.New("session requires a callback")
 	}
 	if c.Wait < 0 {
-		return Review{}, errors.New("worker wait must be nonnegative")
+		return "", errors.New("worker wait must be nonnegative")
 	}
 	args := []string{"session"}
 	if c.Wait > 0 {
@@ -146,16 +172,16 @@ func (c Client) Review(ctx context.Context, name string, work func(*Session) err
 	cmd.Stderr = &diagnostic
 	in, err := cmd.StdinPipe()
 	if err != nil {
-		return Review{}, err
+		return "", err
 	}
 	defer in.Close()
 	out, err := cmd.StdoutPipe()
 	if err != nil {
-		return Review{}, err
+		return "", err
 	}
 	defer out.Close()
 	if err := cmd.Start(); err != nil {
-		return Review{}, commandError(ctx, err, "")
+		return "", commandError(ctx, err, "")
 	}
 	s := &Session{ctx: ctx, enc: json.NewEncoder(in), dec: json.NewDecoder(out)}
 	defer func() {
@@ -177,9 +203,5 @@ func (c Client) Review(ctx context.Context, name string, work func(*Session) err
 		// A received committed receipt is authoritative even if the CLI is
 		// interrupted after sending it.
 	}()
-	receipt, err := s.finish(work(s))
-	if err != nil {
-		return Review{}, err
-	}
-	return Review{Branch: name, Receipt: receipt}, nil
+	return s.finish(work(s), publish)
 }

@@ -28,6 +28,18 @@ theorem trial_erasure (s : State) (events : List Event) :
   | cons e es ih =>
     cases e <;> simp [run, List.filter, trial_preserves_state] at ih ⊢ <;> apply ih
 
+/-- Evaluate always ends an unpublished session with abort and never sends commit. -/
+theorem evaluation_discards (s : State) (hs : s ≠ .publish) (events : List Event)
+    (h : Event.commit ∉ events) : run s (events ++ [.abort]) = .discard := by
+  induction events generalizing s with
+  | nil => cases s <;> simp_all [run, step]
+  | cons e es ih =>
+    have he : e ≠ .commit := fun eq => h (by simp [eq])
+    have tail : Event.commit ∉ es := fun hm => h (List.mem_cons_of_mem _ hm)
+    show run (step s e) (es ++ [.abort]) = .discard
+    apply ih _ _ tail
+    cases s <;> cases e <;> simp_all [step]
+
 theorem discard_is_final (events : List Event) : run .discard events = .discard := by
   induction events with
   | nil => rfl
