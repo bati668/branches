@@ -1,0 +1,245 @@
+package main
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"syscall"
+	"time"
+)
+
+var imageName = regexp.MustCompile("^[0-9a-f]{32}\\.qcow2$")
+
+func syncPath(path string) error {
+	f, err := os.Open(path)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
+}
+func initStore(dir, kernel, initrd string, slots int, timeout time.Duration) error {
+	if kernel == "" || initrd == "" || slots < 1 || slots > 256 {
+		return errors.New("init requires --kernel, --initrd and 1…256 execution slots")
+	}
+	if _, err := os.Lstat(dir); err == nil {
+		return fmt.Errorf("store already exists: %s", dir)
+	} else if !os.IsNotExist(err) {
+		return err
+	}
+	parent := filepath.Dir(dir)
+	if err := os.MkdirAll(parent, 0755); err != nil {
+		return err
+	}
+	staging, err := os.MkdirTemp(parent, ".branches-init-")
+	if err != nil {
+		return err
+	}
+	defer os.RemoveAll(staging)
+	for name, src := range map[string]string{"Image": kernel, "initrd.gz": initrd} {
+		abs, err := filepath.Abs(src)
+		if err != nil {
+			return err
+		}
+		if err := runTool("cp", abs, filepath.Join(staging, name)); err != nil {
+			return err
+		}
+	}
+	id, err := randomID()
+	if err != nil {
+		return err
+	}
+	image := id + ".qcow2"
+	if err := runTool("qemu-img", "create", "-q", "-f", "qcow2", filepath.Join(staging, image), "32M"); err != nil {
+		return err
+	}
+	if err := withVM(staging, image, false, timeout, nil, func(v *vm) error {
+		if err := v.simple("stop"); err != nil {
+			return err
+		}
+		return v.snapshot("savevm branch")
+	}); err != nil {
+		return err
+	}
+	locks := filepath.Join(staging, "locks")
+	if err := os.Mkdir(locks, 0700); err != nil {
+		return err
+	}
+	if err := os.WriteFile(filepath.Join(locks, "gc"), nil, 0600); err != nil {
+		return err
+	}
+	for i := 0; i < slots; i++ {
+		if err := os.WriteFile(filepath.Join(locks, fmt.Sprintf("slot-%d", i)), nil, 0600); err != nil {
+			return err
+		}
+	}
+	db, err := openStore(staging, image)
+	if err != nil {
+		return err
+	}
+	if err = db.Close(); err != nil {
+		return err
+	}
+	for _, file := range []string{"Image", "initrd.gz", image, "heads.db", "locks", "."} {
+		if err = syncPath(filepath.Join(staging, file)); err != nil {
+			return err
+		}
+	}
+	if err = os.Rename(staging, dir); err != nil {
+		return err
+	}
+	return syncPath(parent)
+}
+
+func lockFile(path string, flags int) (*os.File, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	if err = syscall.Flock(int(f.Fd()), flags); err != nil {
+		f.Close()
+		return nil, err
+	}
+	return f, nil
+}
+func lease(dir string) (*os.File, error) {
+	slots, err := filepath.Glob(filepath.Join(dir, "locks", "slot-*"))
+	if err != nil {
+		return nil, err
+	}
+	for _, slot := range slots {
+		f, err := lockFile(slot, syscall.LOCK_EX|syscall.LOCK_NB)
+		if errors.Is(err, syscall.EWOULDBLOCK) {
+			continue
+		}
+		return f, err
+	}
+	return nil, errors.New("all execution slots are busy; retry later")
+}
+func collect(dir string, db *sql.DB) (int, error) {
+	l, err := lockFile(filepath.Join(dir, "locks", "gc"), syscall.LOCK_EX)
+	if err != nil {
+		return 0, err
+	}
+	defer l.Close()
+	rows, err := db.Query("SELECT DISTINCT image FROM branches")
+	if err != nil {
+		return 0, err
+	}
+	defer rows.Close()
+	live := map[string]bool{}
+	for rows.Next() {
+		var name string
+		if err := rows.Scan(&name); err != nil {
+			return 0, err
+		}
+		live[name] = true
+	}
+	if err := rows.Err(); err != nil {
+		return 0, err
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return 0, err
+	}
+	count := 0
+	for _, entry := range entries {
+		n := entry.Name()
+		if imageName.MatchString(n) && !live[n] {
+			if err := os.Remove(filepath.Join(dir, n)); err != nil {
+				return count, err
+			}
+			count++
+		}
+	}
+	return count, nil
+}
+func millis(start time.Time) float64 { return float64(time.Since(start).Microseconds()) / 1000 }
+
+type turnResult struct {
+	response  []byte
+	status    int
+	GuestMS   float64 `json:"guest_response_ms"`
+	TotalMS   float64 `json:"turn_total_ms"`
+	Committed bool    `json:"committed"`
+	Receipt   *string `json:"receipt"`
+}
+
+func turn(dir string, db *sql.DB, name, command string, input []byte, timeout time.Duration) (result turnResult, err error) {
+	start := time.Now()
+	slot, err := lease(dir)
+	if err != nil {
+		return result, err
+	}
+	defer slot.Close()
+	lock, err := lockFile(filepath.Join(dir, "locks", "gc"), syscall.LOCK_SH)
+	if err != nil {
+		return result, err
+	}
+	defer lock.Close()
+	prev, err := lookup(db, name)
+	if err != nil {
+		return result, err
+	}
+	id, err := randomID()
+	if err != nil {
+		return result, err
+	}
+	image := id + ".qcow2"
+	target := filepath.Join(dir, image)
+	// On an ambiguous DB error leave the image for gc, which consults durable heads.
+	gcOnly := false
+	defer func() {
+		if !result.Committed && !gcOnly {
+			os.Remove(target)
+		}
+	}()
+	flag := "--reflink=auto"
+	if runtime.GOOS == "darwin" {
+		flag = "-c"
+	}
+	if err := runTool("cp", flag, filepath.Join(dir, prev.image), target); err != nil {
+		return result, err
+	}
+	err = withVM(dir, image, true, timeout, []*os.File{slot, lock}, func(v *vm) error {
+		var err error
+		result.status, result.response, err = v.executeWithInput(command, input)
+		result.GuestMS = millis(start)
+		if err != nil || result.status != 0 {
+			return err
+		}
+		if err = v.simple("stop"); err != nil {
+			return err
+		}
+		if err = v.snapshot("delvm branch"); err != nil {
+			return err
+		}
+		return v.snapshot("savevm branch")
+	})
+	if err != nil {
+		return result, err
+	}
+	if result.status == 0 {
+		if err = syncPath(target); err != nil {
+			return result, err
+		}
+		if err = syncPath(dir); err != nil {
+			return result, err
+		}
+		gcOnly = true
+		current, err := commitTurn(db, prev, image)
+		if err != nil {
+			gcOnly = !errors.Is(err, errHeadMoved)
+			return result, err
+		}
+		receipt := current.receipt()
+		result.Receipt = &receipt
+		result.Committed = true
+	}
+	result.TotalMS = millis(start)
+	return result, nil
+}

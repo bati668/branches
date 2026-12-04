@@ -9,31 +9,43 @@ Linuxで実行中のプロセスと作業ファイルを保存し、同じ時点
 同じ初期状態から複数の案を試し、選んだ案のファイルと実行中のプロセスを親に引き継げます。成功したターンは `--metrics` で、そのターンが確定した時点の識別子（receipt）を返します。`adopt` は候補の識別子が一致し、かつ親が分岐時点の状態を保っている場合に、親の参照先を1トランザクションで更新します。採用の際に新しいVMやイメージを作る必要はありません。
 
 ```sh
-python3 branches.py fork main fix-a fix-b
-python3 branches.py turn --metrics fix-a 'echo 42 > answer; test "$(cat answer)" = 42' 2> review.json
-review=$(python3 -c 'import json; print(json.load(open("review.json"))["receipt"])')
-python3 branches.py adopt main fix-a --at "$review"
-python3 branches.py turn main 'cat answer'
+./branches fork main fix-a fix-b
+./branches turn --metrics fix-a 'echo 42 > answer; test "$(cat answer)" = 42' 2> review.json
+review=$(jq -er .receipt review.json)
+./branches adopt main fix-a --at "$review"
+./branches turn main 'cat answer'
 ```
 
-`review.json` は成功した検査が返したものを使います。後から `head` で読み直すと、その間に別の処理が書いた世代を選ぶことがあります。旧版のストアは自動移行します。旧版で作った枝の親子関係は記録されていないため、採用に使う候補は移行後に `fork` して作ります。
+`review.json` は成功した検査が返したものを使います。後から `head` で読み直すと、その間に別の処理が書いた世代を選ぶことがあります。旧版のストアは自動移行します。初期のスキーマで親子関係が記録されていない枝は、移行後に改めて分岐してください。既に親子関係を記録しているストアはそのまま使えます。
 
 ## ローカルで試す
 
-Python 3.8以上、QEMUの `qemu-system-aarch64` と `qemu-img`（マシン形式 `virt-9.1` 対応）、curl、bsdtarを使います。macOSではAPFSのクローン、LinuxではGNU cpのreflinkまたはファイルコピーを使います。動作確認環境はApple Silicon、APFS、QEMU 9.1.2です。以下はリポジトリのルートで実行します。
+GoとCコンパイラでCLIをビルドします。例の実行にはjq、QEMUの `qemu-system-aarch64` と `qemu-img`（マシン形式 `virt-9.1` 対応）、curl、bsdtarを使います。macOSではAPFSのクローン、LinuxではGNU cpのreflinkまたはファイルコピーを使います。動作確認環境はApple Silicon、APFS、QEMU 9.1.2です。以下はリポジトリのルートで実行します。Goツールチェーンのバージョンはgo.modに記録しています。
 
 ```sh
-python3 demo/build_guest.py .guest
-python3 branches.py init --kernel .guest/Image --initrd .guest/initrd.gz --max-active 2
-python3 branches.py turn main 'echo baseline > result'
-python3 branches.py fork main experiment control
-python3 branches.py turn --metrics experiment 'echo changed > result; cat result'
-python3 branches.py turn control 'cat result'
+go build -o branches .
+./branches guest .guest
+./branches init --kernel .guest/Image --initrd .guest/initrd.gz --max-active 2
+./branches turn main 'echo baseline > result'
+./branches fork main experiment control
+./branches turn --metrics experiment 'echo changed > result; cat result'
+./branches turn control 'cat result'
 ```
 
-`experiment` は `changed`、`control` は `baseline` を返します。保存先の既定値は `.branches/` です。`--store PATH` をサブコマンドの前に指定すると別の保存先を使えます。ゲストのシェルはBusyBoxです。デモ用LinuxカーネルとBusyBoxはAlpineの公式配布物から取得し、ビルド前にSHA-256を照合します。取得済みの入力を使う場合は `demo/build_guest.py` に `--cache DIR` を渡します。
+`experiment` は `changed`、`control` は `baseline` を返します。保存先の既定値は `.branches/` です。`--store PATH` をサブコマンドの前に指定すると別の保存先を使えます。ゲストのシェルはBusyBoxです。デモ用LinuxカーネルとBusyBoxはAlpineの公式配布物から取得し、ビルド前にSHA-256を照合します。取得済みの入力を使う場合は `./branches guest --cache DIR .guest` を実行します。
+
+## 自分のリポジトリで試す
+
+```sh
+git -C /path/to/project archive --format=tar.gz HEAD |
+  ./branches turn --stdin main 'mkdir source && tar -xzf - -C source'
+./branches fork main fix-a fix-b
+```
+
+指定コミットに含まれるファイルをゲストへ渡します。ゲスト内でSHA-256が一致したあと、コマンドが標準入力から内容を読み取ります。1ターンの入力上限は8 MiBです。転送時間はVMのタイムアウトに含まれます。デモゲストではBusyBoxが使えます。別の言語処理系を必要とする場合は、その処理系を含むゲストを用意してください。
 
 ## 休止・分岐の仕組み
+
 
 | 操作 | 保存状態と実行資源 |
 | --- | --- |
@@ -47,14 +59,14 @@ python3 branches.py turn control 'cat result'
 ## 実機で再現する検証
 
 ```sh
-python3 demo/verify.py .guest --samples 20
+BRANCHES_GUEST=.guest BRANCHES_SAMPLES=20 go test -count=1 -v -run TestVMLifecycle .
 ```
 
 検証では、ゲスト内でFIFOを読むプロセスを起動し、そのシェル変数に41を保持させます。同じ状態から2枝を並行起動し、一方に1、もう一方に9を加え、42と50が返ること、親が41を保持することを確認します。あわせて、ファイル変更の独立性、同じ枝への同時更新、失敗ターンの取り消し、呼び出し元の強制終了、実行枠の上限、古いイメージの回収を検証します。
 
-負荷計測では1,000枝を一括登録し、その時点でqcow2イメージ数が増えないことを確認します。その後、未実行の枝を1件ずつ復元します。`guest_response_ms` は作業用コピーの作成開始からゲストの応答受信まで、`turn_including_checkpoint_ms` は新しいチェックポイントの確定と結果出力までです。どちらもCLIプロセスの起動時間を除きます。`fork_batch_cli_ms` と `bootstrap_cli_ms` はCLI起動を含みます。
+負荷計測では1,000枝を一括登録し、その時点でqcow2イメージ数が増えないことを確認します。その後、未実行の枝を1件ずつ復元します。`guest_response_ms` は作業用コピーの作成開始からゲストの応答受信まで、`turn_total_ms` は新しいチェックポイントの確定と結果出力までです。これらのターン計測はCLI起動を除きます。分岐と初回起動はCLIの呼び出し全体も計測します。
 
-Apple Silicon上の1回の実測値を以下に示します。ARM64ゲストは1 vCPU・192 MiB、QEMU 9.1.2のTCG、APFS、同時実行枠は2です。起動済みテンプレートをローカルディスクに置き、分位点は未実行の20枝を順に起動して求めました。
+Go移植前のApple Silicon上の1回の実測値を以下に示します。ARM64ゲストは1 vCPU・192 MiB、QEMU 9.1.2のTCG、APFS、同時実行枠は2です。起動済みテンプレートをローカルディスクに置き、分位点は未実行の20枝を順に起動して求めました。
 
 | 操作 | 実測 |
 | --- | ---: |
@@ -66,7 +78,7 @@ Apple Silicon上の1回の実測値を以下に示します。ARM64ゲストは1
 
 ## 形式検証
 
-Lean 4.13.0で `python3 formal/conformance.py` を実行すると、採用条件、選択したイメージの一致、古い候補・親の拒否、同じ親からの二重採用の排除、対象外の枝の保存を検査します。Leanモデルから生成した入力を実際のSQLite更新に渡し、成否と確定後の状態を照合します。VMの復元とプロセスの状態は別途実機で検査します。[Leanモデル](formal/Adopt.lean)／[実装との照合](formal/conformance.py)
+Lean 4.13.0で `BRANCHES_LEAN=1 go test -count=1 -v -run TestLeanConformance .` を実行すると、採用条件、選択したイメージの一致、古い候補・親の拒否、同じ親からの二重採用の排除、対象外の枝の保存を検査します。Leanモデルから生成した入力を実際のSQLite更新に渡し、成否と確定後の状態を照合します。VMの復元とプロセスの状態は別途実機で検査します。[Leanモデル](formal/Adopt.lean)／[実装との照合](store_test.go)
 
 ## 適用範囲と次の実験
 

@@ -1,0 +1,270 @@
+package main
+
+import (
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+)
+
+const usage = `branches [--store PATH] [--timeout SECONDS] COMMAND
+
+  guest [--cache DIR] OUTPUT           build an offline ARM64 Linux guest
+  init --kernel IMAGE --initrd INITRD [--max-active N]
+  fork PARENT NAME [NAME ...]          create dormant branches
+  turn [--stdin] [--metrics] NAME SHELL_COMMAND  run and commit a guest command
+  adopt PARENT CHILD --at RECEIPT      adopt a reviewed checkpoint
+  head NAME | list | drop NAME ... | gc`
+
+var branchName = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$")
+
+func namesValid(names []string) error {
+	for _, n := range names {
+		if !branchName.MatchString(n) {
+			return fmt.Errorf("invalid branch name: %q", n)
+		}
+	}
+	return nil
+}
+
+// The original CLI allowed options on either side of branch names.
+// Parse each leading option group, preserving positional arguments and "--".
+func operands(f *flag.FlagSet, args []string) ([]string, error) {
+	var names []string
+	for len(args) > 0 {
+		if args[0] == "--" {
+			return append(names, args[1:]...), nil
+		}
+		if !strings.HasPrefix(args[0], "-") || args[0] == "-" {
+			names = append(names, args[0])
+			args = args[1:]
+			continue
+		}
+		// Parse one option at a time so a later "--" can still quote operands.
+		key, _, hasValue := strings.Cut(strings.TrimLeft(args[0], "-"), "=")
+		n := 1
+		if opt := f.Lookup(key); opt != nil && !hasValue {
+			if boolean, ok := opt.Value.(interface{ IsBoolFlag() bool }); !ok || !boolean.IsBoolFlag() {
+				if len(args) > 1 {
+					n++
+				}
+			}
+		}
+		if err := f.Parse(args[:n]); err != nil {
+			return nil, err
+		}
+		args = args[n:]
+	}
+	return names, nil
+}
+
+func runCLI(args []string) (int, error) {
+	f := flag.NewFlagSet("branches", flag.ContinueOnError)
+	dir := f.String("store", ".branches", "store path")
+	seconds := f.Int("timeout", 60, "VM deadline in seconds")
+	f.Usage = func() { fmt.Fprintln(f.Output(), usage) }
+	if err := f.Parse(args); err != nil {
+		return 1, err
+	}
+	if *seconds < 1 {
+		return 1, errors.New("timeout must be positive")
+	}
+	args = f.Args()
+	if len(args) == 0 {
+		f.Usage()
+		return 2, nil
+	}
+	cmd, args := args[0], args[1:]
+	timeout := time.Duration(*seconds) * time.Second
+	store, err := filepath.Abs(*dir)
+	if err != nil {
+		return 1, err
+	}
+	flags := flag.NewFlagSet(cmd, flag.ContinueOnError)
+	if cmd == "guest" {
+		cache := flags.String("cache", "", "verified asset directory")
+		if err := flags.Parse(args); err != nil {
+			return 1, err
+		}
+		if flags.NArg() != 1 {
+			return 1, errors.New("guest [--cache DIR] OUTPUT")
+		}
+		return 0, buildGuest(flags.Arg(0), *cache)
+	}
+	if cmd == "init" {
+		kernel := flags.String("kernel", "", "Linux kernel")
+		initrd := flags.String("initrd", "", "initial RAM disk")
+		slots := flags.Int("max-active", 4, "execution slots")
+		if err := flags.Parse(args); err != nil {
+			return 1, err
+		}
+		if flags.NArg() != 0 {
+			return 1, errors.New("unexpected init arguments")
+		}
+		return 0, initStore(store, *kernel, *initrd, *slots, timeout)
+	}
+	db, err := openStore(store, "")
+	if err != nil {
+		return 1, err
+	}
+	defer db.Close()
+	var output any
+	switch cmd {
+	case "turn":
+		withInput := flags.Bool("stdin", false, "pass up to 8 MiB of standard input to the guest command")
+		metrics := flags.Bool("metrics", false, "emit timing and receipt on stderr")
+		names, err := operands(flags, args)
+		if err != nil {
+			return 1, err
+		}
+		if len(names) != 2 {
+			return 1, errors.New("turn [--metrics] NAME COMMAND")
+		}
+		if err := namesValid(names[:1]); err != nil {
+			return 1, err
+		}
+		var input []byte
+		if *withInput {
+			const limit = 8 << 20
+			input, err = io.ReadAll(io.LimitReader(os.Stdin, limit+1))
+			if err != nil {
+				return 1, err
+			}
+			if len(input) > limit {
+				return 1, errors.New("turn stdin exceeds 8 MiB")
+			}
+		}
+		start := time.Now()
+		result, err := turn(store, db, names[0], names[1], input, timeout)
+		if err != nil {
+			return 1, err
+		}
+		if _, err = os.Stdout.Write(result.response); err != nil {
+			return 1, err
+		}
+		if *metrics {
+			result.TotalMS = millis(start)
+			if err = json.NewEncoder(os.Stderr).Encode(result); err != nil {
+				return 1, err
+			}
+		}
+		return result.status, nil
+	case "fork":
+		if len(args) < 2 {
+			return 1, errors.New("fork requires a parent and at least one new name")
+		}
+		if err := namesValid(args); err != nil {
+			return 1, err
+		}
+		start := time.Now()
+		if err := fork(db, args[0], args[1:]); err != nil {
+			return 1, err
+		}
+		output = map[string]any{"forked": len(args) - 1, "transaction_ms": millis(start)}
+	case "adopt":
+		receipt := flags.String("at", "", "reviewed generation")
+		names, err := operands(flags, args)
+		if err != nil {
+			return 1, err
+		}
+		if len(names) != 2 || *receipt == "" {
+			return 1, errors.New("adopt PARENT CHILD --at RECEIPT")
+		}
+		if err := namesValid(names); err != nil {
+			return 1, err
+		}
+		h, err := adopt(db, names[0], names[1], *receipt)
+
+		if err != nil {
+			return 1, err
+		}
+		_, err = fmt.Println(h.receipt())
+		return 0, err
+	case "head":
+		if len(args) != 1 {
+			return 1, errors.New("head requires a branch name")
+		}
+		h, err := lookup(db, args[0])
+		if err != nil {
+			return 1, err
+		}
+		_, err = fmt.Println(h.receipt())
+		return 0, err
+	case "drop":
+		if len(args) == 0 {
+			return 1, errors.New("drop requires at least one branch name")
+		}
+		return 0, transaction(db, func(tx *sql.Tx) error {
+			for _, n := range args {
+				r, err := tx.Exec("DELETE FROM branches WHERE name=?", n)
+				if err != nil {
+					return err
+				}
+				count, err := r.RowsAffected()
+				if err != nil {
+					return err
+				}
+				if count == 0 {
+					return fmt.Errorf("unknown branch: %s", n)
+				}
+			}
+			return nil
+		})
+	case "list":
+		if len(args) > 0 {
+			return 1, errors.New("list takes no arguments")
+		}
+		rows, err := db.Query("SELECT name,image FROM branches ORDER BY name")
+		if err != nil {
+			return 1, err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var n, i string
+			if err := rows.Scan(&n, &i); err != nil {
+				return 1, err
+			}
+			if _, err := fmt.Printf("%s\t%s\n", n, i); err != nil {
+				return 1, err
+			}
+		}
+		return 0, rows.Err()
+	case "gc":
+		if len(args) > 0 {
+			return 1, errors.New("gc takes no arguments")
+		}
+		n, err := collect(store, db)
+		if err != nil {
+			return 1, err
+		}
+		output = map[string]int{"deleted": n}
+	default:
+		return 1, fmt.Errorf("unknown command %q\n%s", cmd, usage)
+	}
+	return 0, json.NewEncoder(os.Stdout).Encode(output)
+}
+
+func main() {
+	var code int
+	var err error
+	if len(os.Args) > 1 && os.Args[1] == "_supervise" {
+		err = supervise(os.Args[2:])
+	} else {
+		code, err = runCLI(os.Args[1:])
+	}
+	if errors.Is(err, flag.ErrHelp) {
+		return
+	}
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "branches:", strings.TrimSpace(err.Error()))
+		code = 1
+	}
+	os.Exit(code)
+}

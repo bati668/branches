@@ -1,0 +1,301 @@
+package main
+
+import (
+	"bufio"
+	"bytes"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"syscall"
+	"time"
+)
+
+func randomID() (string, error) {
+	var b [16]byte
+	_, err := rand.Read(b[:])
+	return hex.EncodeToString(b[:]), err
+}
+
+func channel() (net.Conn, *os.File, error) {
+	fd, err := syscall.Socketpair(syscall.AF_UNIX, syscall.SOCK_STREAM, 0)
+	if err != nil {
+		return nil, nil, err
+	}
+	syscall.CloseOnExec(fd[0])
+	syscall.CloseOnExec(fd[1])
+	local := os.NewFile(uintptr(fd[0]), "local")
+	guest := os.NewFile(uintptr(fd[1]), "guest")
+	c, err := net.FileConn(local)
+	local.Close()
+	if err != nil {
+		guest.Close()
+		return nil, nil, err
+	}
+	return c, guest, nil
+}
+
+type vm struct {
+	serial net.Conn
+	lines  *bufio.Scanner
+	enc    *json.Encoder
+	dec    *json.Decoder
+}
+
+func (v *vm) qmp(cmd string, args map[string]string) (json.RawMessage, error) {
+	msg := map[string]any{"execute": cmd}
+	if args != nil {
+		msg["arguments"] = args
+	}
+	if err := v.enc.Encode(msg); err != nil {
+		return nil, err
+	}
+	for {
+		var reply struct {
+			Result json.RawMessage        `json:"return"`
+			Error  *struct{ Desc string } `json:"error"`
+		}
+		if err := v.dec.Decode(&reply); err != nil {
+			return nil, err
+		}
+		if reply.Error != nil {
+			return nil, errors.New(reply.Error.Desc)
+		}
+		if reply.Result != nil {
+			return reply.Result, nil
+		}
+	}
+}
+func (v *vm) simple(cmd string) error { _, err := v.qmp(cmd, nil); return err }
+func (v *vm) snapshot(cmd string) error {
+	raw, err := v.qmp("human-monitor-command", map[string]string{"command-line": cmd})
+	if err != nil {
+		return err
+	}
+	var msg string
+	if err = json.Unmarshal(raw, &msg); err != nil {
+		return err
+	}
+	if strings.TrimSpace(msg) != "" {
+		return errors.New(msg)
+	}
+	return nil
+}
+func (v *vm) readUntil(prefix string) (string, error) {
+	for v.lines.Scan() {
+		line := v.lines.Text()
+		if strings.HasPrefix(line, prefix) {
+			return strings.TrimPrefix(line, prefix), nil
+		}
+	}
+	if err := v.lines.Err(); err != nil {
+		return "", err
+	}
+	return "", io.ErrUnexpectedEOF
+}
+func (v *vm) execute(command string) (int, []byte, error) {
+	payload := base64.StdEncoding.EncodeToString([]byte(command))
+	if len(payload) > 65536 {
+		return 1, nil, errors.New("command exceeds the 64 KiB encoded limit")
+	}
+	id, err := randomID()
+	if err != nil {
+		return 1, nil, err
+	}
+	if _, err = fmt.Fprintf(v.serial, "%s %s\n", id, payload); err != nil {
+		return 1, nil, err
+	}
+	line, err := v.readUntil("AB_RESULT " + id + " ")
+	if err != nil {
+		return 1, nil, err
+	}
+	status, data, ok := strings.Cut(line, " ")
+	code, err := strconv.Atoi(status)
+	if !ok || err != nil || code < 0 || code > 255 {
+		return 1, nil, errors.New("invalid guest result")
+	}
+	out, err := base64.StdEncoding.DecodeString(data)
+	return code, out, err
+}
+
+// The supervisor owns QEMU and inherits the active locks. EOF from the CLI
+// kills QEMU even if the CLI was terminated with SIGKILL.
+func supervise(args []string) error {
+	if len(args) < 2 {
+		return errors.New("invalid supervisor invocation")
+	}
+	n, err := strconv.Atoi(args[0])
+	if err != nil || (n != 2 && n != 4) {
+		return errors.New("invalid descriptor count")
+	}
+	cmd := exec.Command("qemu-system-aarch64", args[1:]...)
+	cmd.Stderr = os.Stderr
+	for i := 0; i < n; i++ {
+		cmd.ExtraFiles = append(cmd.ExtraFiles, os.NewFile(uintptr(i+3), "qemu"))
+	}
+	if err = cmd.Start(); err != nil {
+		return err
+	}
+	go func() { var b [1]byte; os.Stdin.Read(b[:]); cmd.Process.Kill() }()
+	return cmd.Wait()
+}
+
+func withVM(dir, disk string, resume bool, timeout time.Duration, locks []*os.File, fn func(*vm) error) error {
+	serial, sfd, err := channel()
+	if err != nil {
+		return err
+	}
+	defer serial.Close()
+	defer sfd.Close()
+	monitor, mfd, err := channel()
+	if err != nil {
+		return err
+	}
+	defer monitor.Close()
+	defer mfd.Close()
+	files := append([]*os.File{sfd, mfd}, locks...)
+	exe, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(exe, "_supervise", strconv.Itoa(len(files)), "-machine", "virt-9.1,gic-version=2", "-accel", "tcg",
+		"-cpu", "cortex-a72", "-m", "192M", "-smp", "1", "-nodefaults", "-display", "none", "-nic", "none", "-no-reboot", "-S",
+		"-kernel", "Image", "-initrd", "initrd.gz", "-append", "console=ttyAMA0 quiet panic=-1 rdinit=/init",
+		"-drive", "if=none,id=state,format=qcow2,file="+disk, "-device", "virtio-blk-device,drive=state",
+		"-chardev", "socket,id=serial,fd=3", "-serial", "chardev:serial", "-chardev", "socket,id=management,fd=4", "-mon", "chardev=management,mode=control")
+	cmd.Dir = dir
+	cmd.ExtraFiles = files
+	cmd.Stderr = os.Stderr
+	owner, err := cmd.StdinPipe()
+	if err != nil {
+		return err
+	}
+	if err = cmd.Start(); err != nil {
+		owner.Close()
+		return err
+	}
+	sfd.Close()
+	mfd.Close()
+	waited := false
+	defer func() {
+		owner.Close()
+		if !waited {
+			cmd.Wait()
+		}
+	}()
+	deadline := time.Now().Add(timeout)
+	if err = serial.SetDeadline(deadline); err != nil {
+		return err
+	}
+	if err = monitor.SetDeadline(deadline); err != nil {
+		return err
+	}
+	v := vm{serial, bufio.NewScanner(serial), json.NewEncoder(monitor), json.NewDecoder(monitor)}
+	v.lines.Buffer(make([]byte, 4096), 2<<20)
+	var hello map[string]json.RawMessage
+	if err = v.dec.Decode(&hello); err != nil {
+		return err
+	}
+	if hello["QMP"] == nil {
+		return errors.New("invalid QMP greeting")
+	}
+	if err = v.simple("qmp_capabilities"); err != nil {
+		return err
+	}
+	if resume {
+		if err = v.snapshot("loadvm branch"); err != nil {
+			return err
+		}
+	}
+	if err = v.simple("cont"); err != nil {
+		return err
+	}
+	if !resume {
+		if _, err = v.readUntil("AB_READY"); err != nil {
+			return err
+		}
+	}
+	if err = fn(&v); err != nil {
+		return err
+	}
+	if err = v.simple("quit"); err != nil {
+		return err
+	}
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+	waited = true
+	select {
+	case err := <-done:
+		return err
+	case <-time.After(5 * time.Second):
+		owner.Close()
+		<-done
+		return errors.New("QEMU exit timed out")
+	}
+}
+
+func runTool(args ...string) error {
+	cmd := exec.Command(args[0], args[1:]...)
+	var msg bytes.Buffer
+	cmd.Stderr = &msg
+	if err := cmd.Run(); err != nil {
+		return fmt.Errorf("%s: %w: %s", args[0], err, strings.TrimSpace(msg.String()))
+	}
+	return nil
+}
+
+// Stage binary stdin inside the restored guest. Each UART frame fits inside
+// the Linux TTY input buffer, including both layers of base64 encoding.
+func (v *vm) executeWithInput(command string, input []byte) (int, []byte, error) {
+	if input == nil {
+		return v.execute(command)
+	}
+	id, err := randomID()
+	if err != nil {
+		return 1, nil, err
+	}
+	path := "/run/branches-input-" + id
+	guestCmd := func(script string) error {
+		status, out, err := v.execute(script)
+		if err != nil {
+			return err
+		}
+		if status != 0 {
+			return fmt.Errorf("stage guest input: exit %d: %s", status, out)
+		}
+		return nil
+	}
+	if err := guestCmd("umask 077; set -C; : > " + path); err != nil {
+		return 1, nil, err
+	}
+	const chunk = 1536
+	for offset := 0; offset < len(input); offset += chunk {
+		data := input[offset:min(offset+chunk, len(input))]
+		text := base64.StdEncoding.EncodeToString(data)
+		if err := guestCmd("printf %s '" + text + "' | base64 -d >> " + path); err != nil {
+			return 1, nil, err
+		}
+	}
+	hash := fmt.Sprintf("%x", sha256.Sum256(input))
+	if err := guestCmd("echo '" + hash + "  " + path + "' | sha256sum -c - >/dev/null"); err != nil {
+		return 1, nil, err
+	}
+	// Redirect stdin in the guest script itself, preserving heredocs and exec.
+	status, out, err := v.execute("exec < " + path + "\n" + command)
+	if err != nil {
+		return 1, nil, err
+	}
+	if err := guestCmd("rm -f " + path); err != nil {
+		return 1, nil, err
+	}
+	return status, out, nil
+}

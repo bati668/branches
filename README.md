@@ -8,26 +8,40 @@ Suppose a coding agent has started a test server and loaded a fixture into memor
 
 ## Try it
 
-You need Python 3.8+, QEMU with the ARM64 machine type `virt-9.1`, `qemu-img`, curl and bsdtar. On macOS, install QEMU with `brew install qemu`. On Debian trixie, install `qemu-system-arm qemu-utils libarchive-tools curl python3`. The demo builds an ARM64 Linux guest with BusyBox.
+Build from the repository root with Go 1.24 or newer, CGO enabled, and a C compiler. The repository selects Go 1.26.8. The example runs on macOS or Linux and uses jq, QEMU with the ARM64 machine type `virt-9.1`, `qemu-img`, curl and bsdtar. On macOS, install QEMU with `brew install qemu jq`. On Debian trixie, install `qemu-system-arm qemu-utils libarchive-tools curl jq build-essential golang-go`. The demo builds an ARM64 Linux guest with BusyBox.
 
 ```sh
-python3 demo/build_guest.py .guest
-python3 branches.py init --kernel .guest/Image --initrd .guest/initrd.gz
-python3 branches.py turn main 'echo original > answer'
-python3 branches.py fork main candidate control
+go build -o branches .
+./branches guest .guest
+./branches init --kernel .guest/Image --initrd .guest/initrd.gz
+./branches turn main 'echo original > answer'
+./branches fork main candidate control
 
 # Capture the generation produced by the successful test.
-python3 branches.py turn --metrics candidate 'echo 42 > answer; test "$(cat answer)" = 42' 2> review.json
-review=$(python3 -c 'import json; print(json.load(open("review.json"))["receipt"])')
-python3 branches.py adopt main candidate --at "$review"
+./branches turn --metrics candidate 'echo 42 > answer; test "$(cat answer)" = 42' 2> review.json
+review=$(jq -er .receipt review.json)
+./branches adopt main candidate --at "$review"
 
-python3 branches.py turn main 'cat answer'       # 42
-python3 branches.py turn control 'cat answer'    # original
+./branches turn main 'cat answer'       # 42
+./branches turn control 'cat answer'    # original
 ```
 
 Use the receipt emitted by the successful test. A later `head` lookup can identify a generation that nobody tested. A receipt identifies local state and conveys no access rights or certification of test coverage.
 
+## Try a fix from your own checkout
+
+Pass a Git archive through standard input to seed the guest. The archive contains the tracked tree at the specified commit. The host repository and its credentials stay outside the VM unless included in the archive itself.
+
+```sh
+git -C /path/to/project archive --format=tar.gz HEAD |
+  ./branches turn --stdin main 'mkdir source && tar -xzf - -C source'
+./branches fork main fix-a fix-b
+```
+
+The demo guest includes BusyBox. Projects requiring additional compilers or interpreters need a guest with those tools installed. Input is limited to 8 MiB per turn and is verified by SHA-256 before the command runs. With the existing serial transport, transfer time counts toward the VM deadline.
+
 ## Execution model
+
 
 | Operation | Effect |
 | --- | --- |
@@ -42,15 +56,15 @@ Use the receipt emitted by the successful test. A later `head` lookup can identi
 ## Verify a change
 
 ```sh
-python3 formal/conformance.py          # lean on PATH, version pinned in lean-toolchain
-python3 demo/verify.py .guest --samples 20
+BRANCHES_LEAN=1 go test -count=1 -v -run TestLeanConformance .          # lean on PATH, version pinned in lean-toolchain
+BRANCHES_GUEST=.guest go test -count=1 -v -run TestVMLifecycle .
 ```
 
 CI checks the Lean theorems, compares model decisions with the production SQLite update, and runs the Linux guest test. The guest test forks a running FIFO reader that holds a counter in its process memory, races two adoption requests, drops the candidates, collects unused images and reads the winning counter from the parent.
 
 ## Measured selection cost
 
-After a candidate had already passed its test, adopting the checkpoint took 56 ms at p50. Re-running the same command from its fork point and saving the result took 461 ms at p50. Both measurements include CLI startup. The experiment used 20 paired trials on Apple Silicon with QEMU TCG and a 4 MiB hashing workload. [Method and p95](RESEARCH.md) · [Reproduce](demo/compare.py)
+On Apple Silicon with QEMU TCG, the Go CLI adopted a reviewed checkpoint in **7.29 ms at p50** (7.71 ms at p95). Replaying the same 4 MiB hashing command and saving its state took 386.49 ms at p50 (428.56 ms at p95). The 20 paired samples include CLI startup and exclude candidate preparation. [Method](RESEARCH.md) · [Reproduce](integration_test.go)
 
 ## Scope
 

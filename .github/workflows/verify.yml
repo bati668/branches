@@ -17,7 +17,7 @@ jobs:
           tar --zstd -xf "$RUNNER_TEMP/lean.tar.zst" -C "$RUNNER_TEMP"
           echo "$RUNNER_TEMP/lean-$version-linux/bin" >> "$GITHUB_PATH"
       - name: Check proofs and compare executable transitions
-        run: python3 formal/conformance.py
+        run: BRANCHES_LEAN=1 go test -count=1 -v ./...
 
   guest:
     name: Linux VM lifecycle
@@ -28,7 +28,13 @@ jobs:
       - name: Install QEMU and guest build tools
         run: |
           apt-get update
-          apt-get install -y --no-install-recommends ca-certificates git curl python3 libarchive-tools qemu-system-arm qemu-utils
+          apt-get install -y --no-install-recommends ca-certificates git curl golang-go gcc libc6-dev libarchive-tools qemu-system-arm qemu-utils
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: python3 demo/build_guest.py .guest
-      - run: python3 demo/verify.py .guest --samples 3
+      - run: go build -o branches .
+      - run: ./branches guest .guest
+      - name: Fetch the pinned repair fixture
+        run: |
+          git init -q "$RUNNER_TEMP/readlinkf"
+          git -C "$RUNNER_TEMP/readlinkf" fetch --depth=2 https://github.com/ko1nksm/readlinkf.git a1112ce3ff6be50da8f45abe6667e0e4be7d9bb8
+      - name: Run lifecycle and real code-repair tests
+        run: BRANCHES_GUEST=.guest BRANCHES_SAMPLES=3 BRANCHES_REPAIR_REPO="$RUNNER_TEMP/readlinkf" go test -count=1 -v ./...
