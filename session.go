@@ -28,6 +28,8 @@ func sessionStep(s sessionState, event string) sessionState {
 		return s
 	}
 	switch event {
+	case "trial":
+		return s
 	case "ok":
 		return activeSession
 	case "commit":
@@ -86,9 +88,9 @@ func decodeRequest(line []byte) (sessionRequest, error) {
 	}
 
 	switch r.Op {
-	case "exec":
+	case "exec", "trial":
 		if r.Command == nil {
-			return r, errors.New("exec requires command")
+			return r, fmt.Errorf("%s requires command", r.Op)
 		}
 	case "commit", "abort":
 		if r.Command != nil {
@@ -177,17 +179,35 @@ func session(dir string, db *sql.DB, name string, timeout, wait time.Duration, i
 	if req.Op == "commit" {
 		return 1, errors.New("cannot commit an empty session")
 	}
-	// Hold a worker only after the first exec request.
+	// Hold a worker only after the first command request.
 	deadline, _ := ctx.Deadline()
 	status := 0
 	receipt, err := editWorkspace(dir, db, name, deadline, wait, func(v *vm) (bool, error) {
 		state := emptySession
+		// A restored worker starts with the branch tag at its entry checkpoint.
+		// An exec establishes a new baseline for the next group of trials.
+		refresh := false
 		for {
 			event := req.Op
-			if req.Op == "exec" {
+			if req.Op == "commit" && state == emptySession {
+				return false, errors.New("cannot commit an empty session")
+			}
+			if req.Op == "exec" || req.Op == "trial" {
 				var data []byte
 				var err error
-				status, data, err = v.execute(*req.Command)
+				var code int
+				if req.Op == "trial" {
+					code, data, err = v.trial(*req.Command, refresh)
+					refresh = false
+				} else {
+					code, data, err = v.execute(*req.Command)
+					refresh = true
+					status = code
+					event = "ok"
+					if code != 0 {
+						event = "fail"
+					}
+				}
 				if err != nil {
 					return false, err
 				}
@@ -196,12 +216,8 @@ func session(dir string, db *sql.DB, name string, timeout, wait time.Duration, i
 					Event  string `json:"event"`
 					Status int    `json:"status"`
 					Output string `json:"output_b64"`
-				}{"result", status, base64.StdEncoding.EncodeToString(data)}); err != nil {
+				}{"result", code, base64.StdEncoding.EncodeToString(data)}); err != nil {
 					return false, err
-				}
-				event = "ok"
-				if status != 0 {
-					event = "fail"
 				}
 			}
 			state = sessionStep(state, event)

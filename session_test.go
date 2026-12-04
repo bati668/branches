@@ -32,10 +32,10 @@ func TestSessionConformance(t *testing.T) {
 		}
 		seen[f[0]+":"+f[1]] = true
 	}
-	if len(seen) != 16 {
+	if len(seen) != 20 {
 		t.Fatal("missing model transitions")
 	}
-	t.Log("16 session transitions agreed")
+	t.Log("20 session transitions agreed")
 }
 
 type sessionReply struct {
@@ -99,12 +99,60 @@ func (c *sessionClient) reply(t *testing.T) sessionReply {
 }
 func (c *sessionClient) exec(t *testing.T, command, want string, status int) {
 	t.Helper()
-	c.send(t, "exec", command)
+	c.check(t, "exec", command, want, status)
+}
+func (c *sessionClient) check(t *testing.T, op, command, want string, status int) {
+	t.Helper()
+	c.send(t, op, command)
 	r := c.reply(t)
 	data, err := base64.StdEncoding.DecodeString(r.Output)
 	if err != nil || r.Event != "result" || r.Receipt != "" || r.Status != status || string(data) != want {
 		t.Fatalf("unexpected result: %+v (%q)", r, data)
 	}
+}
+
+func TestSessionTrials(t *testing.T) {
+	h := setupVM(t)
+	h.call(t, 0, "fork", "main", "candidate")
+	original := h.call(t, 0, "head", "candidate").stdout
+	images := h.images(t)
+	c := startSession(t, h, "candidate", 30)
+	c.check(t, "trial", "echo bad > note; "+stepCommand(8)+"; exit 17", "49\n", 17)
+	c.check(t, "trial", "cat note; "+stepCommand(0), "base\n41\n", 0)
+	c.send(t, "commit")
+	c.wait(t, 1)
+	if !strings.Contains(c.stderr.String(), "empty session") || h.images(t) != images || h.call(t, 0, "head", "candidate").stdout != original {
+		t.Fatal("trial-only commit changed the store or reported the wrong outcome")
+	}
+
+	c = startSession(t, h, "candidate", 30)
+	c.exec(t, "echo prepared > note; "+stepCommand(1), "42\n", 0)
+	c.check(t, "trial", "echo trial > note; "+stepCommand(8)+"; exit 7", "50\n", 7)
+	c.check(t, "trial", "cat note; "+stepCommand(5), "prepared\n47\n", 0)
+	c.exec(t, "cat note; "+stepCommand(1), "prepared\n43\n", 0)
+	c.check(t, "trial", "rm note; "+stepCommand(9), "52\n", 0)
+	if h.call(t, 0, "head", "candidate").stdout != original {
+		t.Fatal("trial advanced the candidate before commit")
+	}
+	c.send(t, "commit")
+	receipt := c.reply(t).Receipt
+	c.wait(t, 0)
+	h.call(t, 0, "adopt", "main", "candidate", "--at", receipt)
+	h.step(t, "main", 0, 43)
+	if h.call(t, 0, "turn", "main", "cat note").stdout != "prepared" {
+		t.Fatal("trial files leaked into the adopted checkpoint")
+	}
+
+	c = startSession(t, h, "candidate", 30)
+	c.exec(t, stepCommand(3), "46\n", 0)
+	c.check(t, "trial", stepCommand(1), "47\n", 0)
+	winner := h.step(t, "candidate", 2, 45)
+	c.send(t, "commit")
+	c.wait(t, 1)
+	if !strings.Contains(c.stderr.String(), "branch changed") || h.call(t, 0, "head", "candidate").stdout != *winner.Receipt {
+		t.Fatal("rewound session overwrote a concurrent writer")
+	}
+	h.waitSlots(t, 0)
 }
 func (c *sessionClient) wait(t *testing.T, want int) {
 	t.Helper()
@@ -254,11 +302,82 @@ func TestSessionLatency(t *testing.T) {
 	}
 }
 
+// Each input is evaluated against the same live counter. Neither arm publishes.
+func TestTrialLatency(t *testing.T) {
+	pairs := os.Getenv("BRANCHES_TRIAL_PAIRS")
+	if pairs == "" {
+		t.Skip("set BRANCHES_TRIAL_PAIRS to compare fresh and rewound workers")
+	}
+	n, err := strconv.Atoi(pairs)
+	if err != nil || n < 1 {
+		t.Fatal("invalid trial pair count")
+	}
+	h := setupVM(t)
+	original := h.call(t, 0, "head", "main").stdout
+	images := h.images(t)
+	var fresh, grouped, first, warm, exit []float64
+	abort := func(c *sessionClient) {
+		c.send(t, "abort")
+		if c.reply(t).Event != "aborted" {
+			t.Fatal("expected abort")
+		}
+		c.wait(t, 0)
+	}
+	for pair := 0; pair < n; pair++ {
+		for arm := 0; arm < 2; arm++ {
+			reuse := (pair+arm)%2 == 1
+			start := time.Now()
+			var worker *sessionClient
+			if reuse {
+				worker = startSession(t, h, "main", 60)
+			}
+			for delta := 1; delta <= 8; delta++ {
+				at := time.Now()
+				command := "test \"$(cat note)\" = base || exit 99; echo trial > note; " + stepCommand(delta)
+				want := fmt.Sprintf("%d\n", 41+delta)
+				if reuse {
+					worker.check(t, "trial", command, want, 0)
+					if delta == 1 {
+						first = append(first, millis(start))
+					} else {
+						warm = append(warm, millis(at))
+					}
+				} else {
+					single := startSession(t, h, "main", 60)
+					single.exec(t, command, want, 0)
+					abort(single)
+				}
+			}
+			if reuse {
+				at := time.Now()
+				abort(worker)
+				exit = append(exit, millis(at))
+				grouped = append(grouped, millis(start))
+			} else {
+				fresh = append(fresh, millis(start))
+			}
+			if h.images(t) != images || h.call(t, 0, "head", "main").stdout != original {
+				t.Fatal("benchmark published trial work")
+			}
+		}
+	}
+	h.step(t, "main", 0, 41)
+	for _, phase := range []struct {
+		name string
+		ms   []float64
+	}{{"fresh_batch", fresh}, {"trial_batch", grouped}, {"first_trial", first},
+		{"subsequent_trial", warm}, {"abort_and_exit", exit}} {
+		p50, p95 := quantiles(phase.ms)
+		t.Logf("trial phase=%s n=%d p50_ms=%.2f p95_ms=%.2f", phase.name, len(phase.ms), p50, p95)
+	}
+}
+
 func TestSessionRequestGrammar(t *testing.T) {
 	for _, line := range []string{
 		`{}`, `[]`, `null`, `{"op":"abort","op":"commit"}`, `{"Op":"commit"}`,
 		`{"op":"commit","command":null}`, `{"op":"commit","command":""}`,
 		`{"op":"exec"}`, `{"op":"exec","command":"one","command":"two"}`,
+		`{"op":"trial"}`, `{"op":"trial","command":null}`,
 		`{"op":"commit"}{"op":"exec","command":"later"}`,
 	} {
 		if _, err := decodeRequest([]byte(line)); err == nil {

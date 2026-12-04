@@ -67,10 +67,7 @@ func initStore(dir, kernel, initrd, backend string, slots int, timeout time.Dura
 	}
 	if err := withVM(staging, image, profile, false, time.Now().Add(timeout), nil, func(v *vm) error {
 		profile.version = v.observed.version
-		if err := v.simple("stop"); err != nil {
-			return err
-		}
-		return v.snapshot("savevm branch")
+		return v.saveStopped()
 	}); err != nil {
 		return err
 	}
@@ -276,13 +273,7 @@ func editWorkspace(dir string, db *sql.DB, name string, deadline time.Time, wait
 		if err != nil || !publish {
 			return err
 		}
-		if err = v.simple("stop"); err != nil {
-			return err
-		}
-		if err = v.snapshot("delvm branch"); err != nil {
-			return err
-		}
-		return v.snapshot("savevm branch")
+		return v.saveStopped()
 	})
 	if err != nil {
 		return nil, err

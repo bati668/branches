@@ -4,12 +4,13 @@ namespace Session
 
 inductive State where | empty | active | publish | discard
   deriving DecidableEq, Repr
-inductive Event where | ok | fail | commit | abort
+inductive Event where | ok | fail | trial | commit | abort
   deriving DecidableEq, Repr
 
 def step : State → Event → State
   | .publish, _ => .publish
   | .discard, _ => .discard
+  | s, .trial => s
   | _, .ok => .active
   | .active, .commit => .publish
   | _, _ => .discard
@@ -17,6 +18,15 @@ def step : State → Event → State
 def run (s : State) (events : List Event) := events.foldl step s
 
 theorem empty_commit_discards : step .empty .commit = .discard := rfl
+
+theorem trial_preserves_state (s : State) : step s .trial = s := by cases s <;> rfl
+
+theorem trial_erasure (s : State) (events : List Event) :
+    run s (events.filter (· != .trial)) = run s events := by
+  induction events generalizing s with
+  | nil => rfl
+  | cons e es ih =>
+    cases e <;> simp [run, List.filter, trial_preserves_state] at ih ⊢ <;> apply ih
 
 theorem discard_is_final (events : List Event) : run .discard events = .discard := by
   induction events with
@@ -51,8 +61,8 @@ open Session
 def stateName : State → String
   | .empty => "empty" | .active => "active" | .publish => "publish" | .discard => "discard"
 def eventName : Event → String
-  | .ok => "ok" | .fail => "fail" | .commit => "commit" | .abort => "abort"
+  | .ok => "ok" | .fail => "fail" | .trial => "trial" | .commit => "commit" | .abort => "abort"
 def main : IO Unit := do
   for s in [State.empty, .active, .publish, .discard] do
-    for e in [Event.ok, .fail, .commit, .abort] do
+    for e in [Event.ok, .fail, .trial, .commit, .abort] do
       IO.println s!"{stateName s}\t{eventName e}\t{stateName (step s e)}"

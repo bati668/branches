@@ -73,7 +73,8 @@ jobs:
           BRANCHES_BACKEND: amd64-kvm
           BRANCHES_GUEST: .guest-amd64
           BRANCHES_X86_PAIRS: '10'
+          BRANCHES_TRIAL_PAIRS: '6'
         run: |
           go build -o branches .
           ./branches guest --arch amd64 .guest-amd64
-          go test -count=1 -v -run 'Test(X86CheckpointVersion|X86Accelerators|VMDiagnostics|VMLifecycle|InteractiveSession|GoClientReview|WaitForWorker)$' .
+          go test -count=1 -v -run 'Test(X86CheckpointVersion|X86Accelerators|VMDiagnostics|VMLifecycle|InteractiveSession|SessionTrials|TrialLatency|GoClientReview|WaitForWorker)$' .

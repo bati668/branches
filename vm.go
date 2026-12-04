@@ -50,6 +50,8 @@ type vm struct {
 	enc      *json.Encoder
 	dec      *json.Decoder
 	observed observedVM
+	// Set only after a trial restores its saved baseline and leaves CPUs paused.
+	pausedAtCheckpoint bool
 }
 
 func (v *vm) qmp(cmd string, args map[string]string) (json.RawMessage, error) {
@@ -91,6 +93,44 @@ func (v *vm) snapshot(cmd string) error {
 	}
 	return nil
 }
+
+// The branch tag belongs to this worker's private image. QEMU replaces an
+// existing snapshot of the same name, including its guest RAM and disk state.
+func (v *vm) saveStopped() error {
+	if v.pausedAtCheckpoint {
+		return nil
+	}
+	if err := v.simple("stop"); err != nil {
+		return err
+	}
+	return v.snapshot("savevm branch")
+}
+
+// Restore the group's saved baseline before delivering a trial result.
+// A protocol or snapshot error invalidates the entire private worker.
+func (v *vm) trial(command string, refresh bool) (int, []byte, error) {
+	if refresh {
+		if err := v.saveStopped(); err != nil {
+			return 0, nil, err
+		}
+		if err := v.simple("cont"); err != nil {
+			return 0, nil, err
+		}
+	}
+	status, out, err := v.execute(command)
+	if err != nil {
+		return 0, nil, err
+	}
+	if err := v.simple("stop"); err != nil {
+		return 0, nil, err
+	}
+	if err := v.snapshot("loadvm branch"); err != nil {
+		return 0, nil, err
+	}
+	// Keep background guest processes at the baseline while awaiting input.
+	v.pausedAtCheckpoint = true
+	return status, out, nil
+}
 func (v *vm) readUntil(prefix string) (string, error) {
 	for v.lines.Scan() {
 		line := v.lines.Text()
@@ -111,6 +151,12 @@ func (v *vm) execute(command string) (int, []byte, error) {
 	id, err := randomID()
 	if err != nil {
 		return 1, nil, err
+	}
+	if v.pausedAtCheckpoint {
+		if err := v.simple("cont"); err != nil {
+			return 1, nil, err
+		}
+		v.pausedAtCheckpoint = false
 	}
 	if _, err = fmt.Fprintf(v.serial, "%s %s\n", id, payload); err != nil {
 		return 1, nil, err

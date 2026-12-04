@@ -135,7 +135,14 @@ func TestGoClientReview(t *testing.T) {
 			if err != nil {
 				return err
 			}
-			_, err = s.Exec("printf %s " + strings.TrimSpace(string(out)) + " > reviewed-counter")
+			value := strings.TrimSpace(string(out))
+			if _, err := s.Exec("printf %s " + value + " > reviewed-counter"); err != nil {
+				return err
+			}
+			if _, err := s.Trial("rm reviewed-counter; exit 3"); !errors.As(err, &guest) || guest.Status != 3 {
+				t.Fatalf("unexpected trial result: %v", err)
+			}
+			_, err = s.Trial("test \"$(cat reviewed-counter)\" = " + value)
 			return err
 		})
 		if err != nil {

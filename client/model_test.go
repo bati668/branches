@@ -27,7 +27,7 @@ func TestMain(m *testing.M) {
 				os.Exit(0)
 			}
 			switch req.Op {
-			case "exec":
+			case "exec", "trial":
 				status := 0
 				if req.Command == "fail" {
 					status = 19
@@ -92,6 +92,11 @@ func TestReviewConformance(t *testing.T) {
 		}
 		c := client.Client{Binary: bin, Store: dir}
 		r, err := c.Review(context.Background(), "candidate", func(s *client.Session) error {
+			out, err := s.Trial("fail")
+			var guest *client.CommandError
+			if !errors.As(err, &guest) || guest.Status != 19 || string(out) != "\x00\xff" {
+				t.Fatalf("trial result: %x %v", out, err)
+			}
 			for i := 0; i < n; i++ {
 				cmd := "fail"
 				if mask&(1<<i) != 0 {

@@ -20,7 +20,7 @@ func (e *CommandError) Error() string {
 // arrive. Re-executing the command may apply it twice.
 var ErrCommitUnconfirmed = errors.New("commit outcome unconfirmed")
 
-// Session is valid inside a Review callback. Calls to Exec run serially.
+// Session is valid inside a Review callback. Exec and Trial run serially.
 type Session struct {
 	mu          sync.Mutex
 	ctx         context.Context
@@ -38,8 +38,21 @@ type event struct {
 }
 
 // Exec runs a shell command and returns its combined stdout and stderr. Every
-// command must succeed for the session to commit, even if its error is ignored.
+// Exec must succeed for the session to commit, even if its error is ignored.
 func (s *Session) Exec(command string) ([]byte, error) {
+	return s.run("exec", command)
+}
+
+// Trial runs a command and restores the group's baseline before returning its
+// output. Trials before any Exec use the entry checkpoint. The first Trial
+// after a successful Exec captures the current working state as a new baseline.
+// A guest CommandError is a trial result and leaves the review usable. Errors
+// in execution or restoration prevent commit. A review needs at least one Exec.
+func (s *Session) Trial(command string) ([]byte, error) {
+	return s.run("trial", command)
+}
+
+func (s *Session) run(op, command string) ([]byte, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.closed {
@@ -55,7 +68,7 @@ func (s *Session) Exec(command string) ([]byte, error) {
 	err := s.enc.Encode(struct {
 		Op      string `json:"op"`
 		Command string `json:"command"`
-	}{"exec", command})
+	}{op, command})
 	var reply event
 	if err == nil {
 		err = s.dec.Decode(&reply)
@@ -67,11 +80,17 @@ func (s *Session) Exec(command string) ([]byte, error) {
 		s.failure = err
 		return nil, err
 	}
-	s.ran = true
-	if *reply.Status != 0 {
-		s.failure = &CommandError{Status: *reply.Status}
+	if op == "exec" {
+		s.ran = true
 	}
-	return *reply.Output, s.failure
+	if *reply.Status != 0 {
+		guestErr := &CommandError{Status: *reply.Status}
+		if op == "exec" {
+			s.failure = guestErr
+		}
+		return *reply.Output, guestErr
+	}
+	return *reply.Output, nil
 }
 
 func (s *Session) finish(callbackErr error) (string, error) {
