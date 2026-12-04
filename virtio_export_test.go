@@ -90,6 +90,22 @@ func TestVirtioTransferIntegrity(t *testing.T) {
 	}
 }
 
+type failingExportWriter struct{ err error }
+
+func (w failingExportWriter) Write([]byte) (int, error) { return 0, w.err }
+
+func TestVirtioOutputFailure(t *testing.T) {
+	outErr := errors.New("output disk full")
+	// Exceed the socket buffer so the peer observes the reader's shutdown.
+	_, err := receiveVirtioArchive(failingExportWriter{outErr}, time.Now().Add(5*time.Second), func(peer *os.File) ([]byte, error) {
+		_, sendErr := peer.Write(make([]byte, 2<<20))
+		return nil, sendErr
+	})
+	if !errors.Is(err, outErr) {
+		t.Fatalf("lost output failure: %v", err)
+	}
+}
+
 func TestVirtioExport(t *testing.T) {
 	guest := os.Getenv("BRANCHES_GUEST")
 	if guest == "" {

@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
@@ -139,11 +140,13 @@ func receiveVirtioArchive(out io.Writer, deadline time.Time, run func(*os.File) 
 		conn.Close()
 	}
 	data := <-done
-	if runErr != nil {
+	// A guest failure closes the reader deliberately. Preserve a genuine
+	// local transfer failure (for example a full output disk) alongside it.
+	if runErr != nil && errors.Is(data.err, net.ErrClosed) {
 		return archiveResult{}, runErr
 	}
-	if data.err != nil {
-		return archiveResult{}, data.err
+	if err := errors.Join(runErr, data.err); err != nil {
+		return archiveResult{}, err
 	}
 	return verifyArchive(true, data.size, data.digest, response)
 }
