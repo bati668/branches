@@ -64,11 +64,7 @@ func receiveArchive(lines *bufio.Scanner, begin, result string, out io.Writer) (
 			if status != 0 {
 				return archiveResult{}, fmt.Errorf("guest archive exited %d: %s", status, strings.TrimSpace(string(response)))
 			}
-			digest := fmt.Sprintf("%x", hash.Sum(nil))
-			if !started || size == 0 || strings.TrimSpace(string(response)) != digest+"  -" {
-				return archiveResult{}, errors.New("guest archive digest mismatch")
-			}
-			return archiveResult{SHA256: digest, Bytes: size}, nil
+			return verifyArchive(started, size, fmt.Sprintf("%x", hash.Sum(nil)), response)
 		}
 		if !started {
 			started = line == begin
@@ -90,17 +86,119 @@ func receiveArchive(lines *bufio.Scanner, begin, result string, out io.Writer) (
 	return archiveResult{}, io.ErrUnexpectedEOF
 }
 
-func exportWorkspace(dir string, db *sql.DB, name, at, dest string, timeout, wait time.Duration) (archiveResult, error) {
+func verifyArchive(started bool, size int64, digest string, response []byte) (archiveResult, error) {
+	if !started || size <= 0 || strings.TrimSpace(string(response)) != digest+"  -" {
+		return archiveResult{}, errors.New("guest archive digest mismatch")
+	}
+	return archiveResult{SHA256: digest, Bytes: size}, nil
+}
+
+// Device numbers depend on the machine and probe order. Select the named port.
+const findExportPort = `port=""
+for p in /sys/class/virtio-ports/*; do
+  if test -r "$p/name" && test "$(cat "$p/name")" = org.branches.export && test -c "/dev/${p##*/}"; then
+    port="/dev/${p##*/}"
+    break
+  fi
+done
+test -n "$port" || { echo 'org.branches.export not found'; exit 1; }`
+
+const virtioArchiveScript = `set -eu
+set -o pipefail
+` + findExportPort + `
+cd /work
+tar -cf - . | gzip -1 | tee "$port" | sha256sum`
+
+// Pump the raw channel while the guest is running. After QEMU exits the last
+// peer descriptor is closed and EOF delimits its bytes, including queued data.
+func receiveVirtioArchive(out io.Writer, deadline time.Time, run func(*os.File) ([]byte, error)) (archiveResult, error) {
+	conn, peer, err := channel()
+	if err != nil {
+		return archiveResult{}, err
+	}
+	defer conn.Close()
+	defer peer.Close()
+	if err := conn.SetReadDeadline(deadline); err != nil {
+		return archiveResult{}, err
+	}
+	type received struct {
+		size   int64
+		digest string
+		err    error
+	}
+	done := make(chan received, 1)
+	go func() {
+		hash := sha256.New()
+		n, err := io.Copy(io.MultiWriter(out, hash), conn)
+		conn.Close()
+		done <- received{n, fmt.Sprintf("%x", hash.Sum(nil)), err}
+	}()
+	response, runErr := run(peer)
+	peer.Close()
+	if runErr != nil {
+		conn.Close()
+	}
+	data := <-done
+	if runErr != nil {
+		return archiveResult{}, runErr
+	}
+	if data.err != nil {
+		return archiveResult{}, data.err
+	}
+	return verifyArchive(true, data.size, data.digest, response)
+}
+
+func selectExportTransport(hasVirtio bool, request string) (bool, error) {
+	switch request {
+	case "auto":
+		return hasVirtio, nil
+	case "console":
+		return false, nil
+	case "virtio":
+		if !hasVirtio {
+			return false, errors.New("checkpoint has no virtio export device")
+		}
+		return true, nil
+	default:
+		return false, fmt.Errorf("unknown export route %q", request)
+	}
+}
+
+func exportWorkspace(dir string, db *sql.DB, name, at, dest, via string, timeout, wait time.Duration) (archiveResult, error) {
 	if at == "" {
 		return archiveResult{}, errors.New("export requires a generation receipt")
 	}
 	return writeArchive(dest, func(out io.Writer) (archiveResult, error) {
+		profile, err := loadRuntime(db)
+		if err != nil {
+			return archiveResult{}, err
+		}
+		deadline := time.Now().Add(timeout)
 		var result archiveResult
-		_, err := editWorkspace(dir, db, name, at, time.Now().Add(timeout), wait, func(v *vm) (bool, error) {
-			var err error
-			result, err = v.streamWorkspace(out)
-			return false, err
-		})
+		bulk, err := selectExportTransport(profile.virtioExport, via)
+		if err != nil {
+			return archiveResult{}, err
+		}
+		if bulk {
+			result, err = receiveVirtioArchive(out, deadline, func(port *os.File) ([]byte, error) {
+				var response []byte
+				_, err := editWorkspace(dir, db, name, at, deadline, wait, port, func(v *vm) (bool, error) {
+					status, data, err := v.execute(virtioArchiveScript)
+					if err == nil && status != 0 {
+						err = fmt.Errorf("guest archive exited %d: %s", status, strings.TrimSpace(string(data)))
+					}
+					response = data
+					return false, err
+				})
+				return response, err
+			})
+		} else {
+			_, err = editWorkspace(dir, db, name, at, deadline, wait, nil, func(v *vm) (bool, error) {
+				var err error
+				result, err = v.streamWorkspace(out)
+				return false, err
+			})
+		}
 		if errors.Is(err, errHeadMoved) {
 			return archiveResult{}, errors.New("requested receipt is no longer the branch head")
 		}

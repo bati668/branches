@@ -193,7 +193,9 @@ func supervise(args []string) error {
 		return errors.New("invalid supervisor invocation")
 	}
 	n, err := strconv.Atoi(args[0])
-	if err != nil || (n != 2 && n != 4) {
+	// Init passes the control sockets. Workers also pass their two leases,
+	// and a bulk export passes one additional socket.
+	if err != nil || (n != 2 && n != 4 && n != 5) {
 		return errors.New("invalid descriptor count")
 	}
 	profile, ok := machineFor(args[1])
@@ -222,7 +224,7 @@ func (d *launchDiagnostics) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func withVM(dir, disk string, runtime vmRuntime, resume bool, deadline time.Time, locks []*os.File, fn func(*vm) error) (err error) {
+func withVM(dir, disk string, runtime vmRuntime, resume bool, deadline time.Time, locks []*os.File, exportPort *os.File, fn func(*vm) error) (err error) {
 	p, ok := machineFor(runtime.backend)
 	if !ok {
 		return fmt.Errorf("unknown backend %q", runtime.backend)
@@ -239,7 +241,14 @@ func withVM(dir, disk string, runtime vmRuntime, resume bool, deadline time.Time
 	}
 	defer monitor.Close()
 	defer mfd.Close()
-	files := append([]*os.File{sfd, mfd}, locks...)
+	files := []*os.File{sfd, mfd}
+	if exportPort != nil {
+		if !runtime.virtioExport {
+			return errors.New("checkpoint has no virtio export device")
+		}
+		files = append(files, exportPort)
+	}
+	files = append(files, locks...)
 	exe, err := os.Executable()
 	if err != nil {
 		return err
@@ -250,6 +259,18 @@ func withVM(dir, disk string, runtime vmRuntime, resume bool, deadline time.Time
 		"-drive", "if=none,id=state,format=qcow2,file="+disk, "-device", "virtio-blk-device,drive=state",
 		"-chardev", "socket,id=serial,fd=3", "-serial", "chardev:serial", "-chardev", "socket,id=management,fd=4", "-mon", "chardev=management,mode=control")
 	cmd.Dir = dir
+	if runtime.virtioExport {
+		chardev := "null,id=export"
+		if exportPort != nil {
+			chardev = "socket,id=export,fd=5"
+		}
+		controller := "virtio-serial-device,id=exportbus"
+		if p.arch == "aarch64" {
+			controller = "virtio-serial-pci,id=exportbus"
+		}
+		cmd.Args = append(cmd.Args, "-chardev", chardev, "-device", controller, "-device",
+			"virtserialport,bus=exportbus.0,nr=1,chardev=export,name=org.branches.export")
+	}
 	cmd.ExtraFiles = files
 	var diagnostics launchDiagnostics
 	cmd.Stderr = &diagnostics

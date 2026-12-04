@@ -182,7 +182,7 @@ func session(dir string, db *sql.DB, name string, timeout, wait time.Duration, i
 	// Hold a worker only after the first command request.
 	deadline, _ := ctx.Deadline()
 	status := 0
-	receipt, err := editWorkspace(dir, db, name, "", deadline, wait, func(v *vm) (bool, error) {
+	receipt, err := editWorkspace(dir, db, name, "", deadline, wait, nil, func(v *vm) (bool, error) {
 		state := emptySession
 		// A restored worker starts with the branch tag at its entry checkpoint.
 		// An exec establishes a new baseline for the next group of trials.

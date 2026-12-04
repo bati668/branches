@@ -152,7 +152,7 @@ scratch=$(mktemp -d)
 git clone --depth 1 --branch v2.3.0 https://github.com/cespare/xxhash.git "$scratch/xxhash"
 git -C "$scratch/xxhash" archive --output="$scratch/xxhash.tar" 998dce232f17418a7a5721ecf87ca714025a3243
 ./branches guest --go --cache "$scratch/assets" "$scratch/go-guest"
-./branches --store "$scratch/go-store" init --memory-mib 1024 \
+./branches --store "$scratch/go-store" init --memory-mib 1024 --export-transport virtio \
   --kernel "$scratch/go-guest/Image" --initrd "$scratch/go-guest/initrd.gz" \
   --workspace-tar "$scratch/xxhash.tar"
 ./branches --store "$scratch/go-store" --timeout 540 turn main 'go test -count=1 .'
@@ -173,6 +173,8 @@ tar -tzf accepted.tar.gz
 In Go, call `c.Export(ctx, reviewed, "accepted.tar.gz")`. A stale receipt fails at worker selection. Once selected, the private copy lets an in-flight export finish from that generation even if the named branch moves. The guest streams the archive to a temporary file on the host. The CLI verifies the digest before publishing the destination and preserves existing files. The export leaves the branch head unchanged. For larger exports, set the global `--timeout` in seconds before `export`. [Measured transfer times](RESEARCH.md#2026-12-04--taking-reviewed-source-back-to-the-host)
 
 The archive contains the workspace files and symlink targets. Linux processes, memory and files elsewhere in the guest remain in the VM checkpoint. Because the private VM resumes to run tar, quiesce workspace writers before committing if you need a consistent multi-file build artifact. [Go source review and host rebuild](compiler_test.go)
+
+For bulk artifacts, create a store with `init --export-transport virtio`. This adds a named virtio port to the VM. The CLI attaches a private Unix socket during export and sends the compressed archive as binary data. Ordinary workers use a null endpoint. ARM64 uses a PCI controller and x86 microVMs use MMIO. The supplied Linux guests support both configurations. Initialization checks the guest driver before publishing the store. Existing stores keep their console device. `branches info` reports the configured route. Use `export --via console` to select the console on a virtio-enabled store, or `--via virtio` to require the bulk device. A virtio-enabled store needs a CLI that reads store format 4.
 
 ## Execution model
 

@@ -142,7 +142,7 @@ scratch=$(mktemp -d)
 git clone --depth 1 --branch v2.3.0 https://github.com/cespare/xxhash.git "$scratch/xxhash"
 git -C "$scratch/xxhash" archive --output="$scratch/xxhash.tar" 998dce232f17418a7a5721ecf87ca714025a3243
 ./branches guest --go --cache "$scratch/assets" "$scratch/go-guest"
-./branches --store "$scratch/go-store" init --memory-mib 1024 \
+./branches --store "$scratch/go-store" init --memory-mib 1024 --export-transport virtio \
   --kernel "$scratch/go-guest/Image" --initrd "$scratch/go-guest/initrd.gz" \
   --workspace-tar "$scratch/xxhash.tar"
 ./branches --store "$scratch/go-store" --timeout 540 turn main 'go test -count=1 .'
@@ -163,6 +163,8 @@ tar -tzf accepted.tar.gz
 Goアプリからは `c.Export(ctx, reviewed, "accepted.tar.gz")` を呼べます。開始時に枝が別の世代に進んでいれば失敗します。取得中に枝が進んでも、選択済みの世代のコピーから読み続けます。ホストとゲストで圧縮データのSHA-256が一致した時点でファイルを公開し、既存の出力先は上書きしません。 大きなアーカイブには、`export` の前に `--timeout 秒数` を指定して転送時間を確保できます。[転送時間の実測](RESEARCH.md#2026-12-04--taking-reviewed-source-back-to-the-host)
 
 対象は `/work` のファイルとシンボリックリンクです。メモリや実行中のプロセスはVMのチェックポイントに保存されます。コピーしたVMを再開してtarを実行するため、複数ファイルを同じ時点の内容として取り出すには、書き込みを止めてからレビューを確定してください。[取り出したGoソースをホストで再ビルドするテスト](compiler_test.go)
+
+大きな成果物を扱う場合は、ストアの初期化時に `--export-transport virtio` を指定できます。書き出し時に専用のvirtioポートをホストのUnixソケットへ接続し、圧縮したデータをバイナリで送ります。通常のワーカーではこのポートの出力先を破棄用デバイスにします。付属のLinuxゲストはARM64のPCIとx86 microVMのMMIOに対応し、初期化時にポートを認識できることを確かめます。既存ストアは従来のコンソールを使います。`branches info` で設定を確認でき、virtioストアでも `export --via console` と指定すればコンソールを使えます。virtioストアを開くにはストア形式4に対応したCLIが必要です。
 
 ## 休止・分岐の仕組み
 

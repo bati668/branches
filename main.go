@@ -17,13 +17,13 @@ import (
 const usage = `branches [--store PATH] [--timeout SECONDS] COMMAND
 
   guest [--arch arm64|amd64] [--cache DIR] [--go] OUTPUT  build an offline Linux guest
-  init --kernel IMAGE --initrd INITRD [--workspace-tar FILE|-] [--backend arm64-tcg|amd64-tcg|amd64-kvm] [--memory-mib N] [--max-active N]
+  init --kernel IMAGE --initrd INITRD [--workspace-tar FILE|-] [--backend arm64-tcg|amd64-tcg|amd64-kvm] [--memory-mib N] [--max-active N] [--export-transport console|virtio]
   fork PARENT NAME [NAME ...]          create dormant branches
   turn [--wait DURATION] [--stdin] [--metrics] NAME SHELL_COMMAND
                                        run and commit a guest command
   session [--wait DURATION] NAME       send JSON exec, trial, commit or abort requests to one VM
   adopt PARENT CHILD --at RECEIPT      adopt a reviewed checkpoint
-  export NAME --at RECEIPT OUTPUT      write /work as a verified tar.gz
+  export [--via auto|console|virtio] NAME --at RECEIPT OUTPUT   write /work as a verified tar.gz
   info | head NAME | list | drop NAME ... | gc`
 
 var branchName = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$")
@@ -113,6 +113,7 @@ func runCLI(args []string) (int, error) {
 		slots := flags.Int("max-active", 4, "execution slots")
 		memory := flags.Int64("memory-mib", defaultMemoryMiB, "RAM per active guest in MiB")
 		backend := flags.String("backend", defaultBackend, "checkpoint runtime")
+		transport := flags.String("export-transport", "console", "workspace export device (console or virtio)")
 		workspace := flags.String("workspace-tar", "", "seed /work at boot from tar or tar.gz (use - for stdin)")
 		if err := flags.Parse(args); err != nil {
 			return 1, err
@@ -131,7 +132,7 @@ func runCLI(args []string) (int, error) {
 			defer file.Close()
 			input = file
 		}
-		return 0, initStore(store, *kernel, *initrd, *backend, *slots, *memory, timeout, input)
+		return 0, initStore(store, *kernel, *initrd, *backend, *transport, *slots, *memory, timeout, input)
 	}
 	db, err := openStore(store, "")
 	if err != nil {
@@ -142,17 +143,18 @@ func runCLI(args []string) (int, error) {
 	switch cmd {
 	case "export":
 		at := flags.String("at", "", "generation receipt to export")
+		via := flags.String("via", "auto", "archive transfer route (auto, console or virtio)")
 		names, err := operands(flags, args)
 		if err != nil {
 			return 1, err
 		}
 		if len(names) != 2 || *at == "" || wait < 0 {
-			return 1, errors.New("export [--wait DURATION] NAME --at RECEIPT OUTPUT")
+			return 1, errors.New("export [--wait DURATION] [--via auto|console|virtio] NAME --at RECEIPT OUTPUT")
 		}
 		if err := namesValid(names[:1]); err != nil {
 			return 1, err
 		}
-		output, err = exportWorkspace(store, db, names[0], *at, names[1], timeout, wait)
+		output, err = exportWorkspace(store, db, names[0], *at, names[1], *via, timeout, wait)
 		if err != nil {
 			return 1, err
 		}
@@ -165,14 +167,19 @@ func runCLI(args []string) (int, error) {
 			return 1, err
 		}
 		p, _ := machineFor(r.backend)
+		transport := "console"
+		if r.virtioExport {
+			transport = "virtio"
+		}
 		output = struct {
-			Backend     string `json:"backend"`
-			Target      string `json:"target"`
-			Accelerator string `json:"accelerator"`
-			Machine     string `json:"machine"`
-			QEMUVersion string `json:"qemu_version,omitempty"`
-			MemoryMiB   int64  `json:"memory_mib"`
-		}{r.backend, p.arch, p.accel, p.machine, r.version, r.memoryMiB}
+			Backend         string `json:"backend"`
+			Target          string `json:"target"`
+			Accelerator     string `json:"accelerator"`
+			Machine         string `json:"machine"`
+			QEMUVersion     string `json:"qemu_version,omitempty"`
+			MemoryMiB       int64  `json:"memory_mib"`
+			ExportTransport string `json:"export_transport"`
+		}{r.backend, p.arch, p.accel, p.machine, r.version, r.memoryMiB, transport}
 	case "session":
 		names, err := operands(flags, args)
 		if err != nil {

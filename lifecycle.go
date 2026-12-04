@@ -25,7 +25,7 @@ func syncPath(path string) error {
 	defer f.Close()
 	return f.Sync()
 }
-func initStore(dir, kernel, initrd, backend string, slots int, memoryMiB int64, timeout time.Duration, workspace io.Reader) error {
+func initStore(dir, kernel, initrd, backend, transport string, slots int, memoryMiB int64, timeout time.Duration, workspace io.Reader) error {
 	if _, ok := machineFor(backend); !ok {
 		return fmt.Errorf("unknown backend %q", backend)
 	}
@@ -35,7 +35,10 @@ func initStore(dir, kernel, initrd, backend string, slots int, memoryMiB int64, 
 	if !validMemoryMiB(memoryMiB) {
 		return errors.New("--memory-mib must be positive and representable in bytes")
 	}
-	profile := vmRuntime{backend: backend, memoryMiB: memoryMiB}
+	if transport != "console" && transport != "virtio" {
+		return fmt.Errorf("unknown export transport %q", transport)
+	}
+	profile := vmRuntime{backend: backend, memoryMiB: memoryMiB, virtioExport: transport == "virtio"}
 	if kernel == "" || initrd == "" || slots < 1 || slots > 256 {
 		return errors.New("init requires --kernel, --initrd and 1…256 execution slots")
 	}
@@ -77,8 +80,17 @@ func initStore(dir, kernel, initrd, backend string, slots int, memoryMiB int64, 
 	if err := runTool("qemu-img", "create", "-q", "-f", "qcow2", filepath.Join(staging, image), "32M"); err != nil {
 		return err
 	}
-	if err := withVM(staging, image, profile, false, time.Now().Add(timeout), nil, func(v *vm) error {
+	if err := withVM(staging, image, profile, false, time.Now().Add(timeout), nil, nil, func(v *vm) error {
 		profile.version = v.observed.version
+		if profile.virtioExport {
+			status, diagnostic, err := v.execute(findExportPort)
+			if err != nil {
+				return err
+			}
+			if status != 0 {
+				return fmt.Errorf("guest lacks the named virtio export port: %s", strings.TrimSpace(string(diagnostic)))
+			}
+		}
 		if verify != "" {
 			status, data, err := v.execute(verify)
 			if err != nil {
@@ -234,7 +246,7 @@ type turnResult struct {
 
 // editWorkspace publishes exactly one checkpoint if work requests a commit.
 // Commands within an edit share a private VM. The original head stays visible until CAS.
-func editWorkspace(dir string, db *sql.DB, name, expected string, deadline time.Time, wait time.Duration, work func(*vm) (bool, error)) (*string, error) {
+func editWorkspace(dir string, db *sql.DB, name, expected string, deadline time.Time, wait time.Duration, exportPort *os.File, work func(*vm) (bool, error)) (*string, error) {
 	if wait > 0 && expected == "" {
 		h, err := lookup(db, name)
 		if err != nil {
@@ -287,7 +299,7 @@ func editWorkspace(dir string, db *sql.DB, name, expected string, deadline time.
 		return nil, err
 	}
 	var publish bool
-	err = withVM(dir, image, profile, true, deadline, []*os.File{slot, lock}, func(v *vm) error {
+	err = withVM(dir, image, profile, true, deadline, []*os.File{slot, lock}, exportPort, func(v *vm) error {
 		var err error
 		publish, err = work(v)
 		if err != nil || !publish {
@@ -320,7 +332,7 @@ func editWorkspace(dir string, db *sql.DB, name, expected string, deadline time.
 func turn(dir string, db *sql.DB, name, command string, input []byte, timeout, wait time.Duration) (turnResult, error) {
 	var result turnResult
 	start := time.Now()
-	receipt, err := editWorkspace(dir, db, name, "", start.Add(timeout), wait, func(v *vm) (bool, error) {
+	receipt, err := editWorkspace(dir, db, name, "", start.Add(timeout), wait, nil, func(v *vm) (bool, error) {
 		var err error
 		result.status, result.response, err = v.executeWithInput(command, input)
 		result.GuestMS = millis(start)

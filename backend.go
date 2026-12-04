@@ -37,6 +37,7 @@ func validMemoryMiB(n int64) bool { return n > 0 && n <= math.MaxInt64>>20 }
 type vmRuntime struct {
 	backend, version string
 	memoryMiB        int64
+	virtioExport     bool
 }
 type observedVM struct {
 	arch, version string
@@ -68,7 +69,8 @@ func loadRuntime(db *sql.DB) (vmRuntime, error) {
 	switch schema {
 	case 2:
 		err = db.QueryRow("SELECT backend,qemu_version FROM vm_runtime WHERE id=1").Scan(&r.backend, &r.version)
-	case 3:
+	case 3, 4:
+		r.virtioExport = schema == 4
 		err = db.QueryRow("SELECT backend,qemu_version,memory_mib FROM vm_runtime WHERE id=1").Scan(&r.backend, &r.version, &r.memoryMiB)
 	default:
 		return r, fmt.Errorf("unsupported store version: %d", schema)
@@ -83,18 +85,22 @@ func loadRuntime(db *sql.DB) (vmRuntime, error) {
 }
 
 func saveRuntime(db *sql.DB, r vmRuntime) error {
-	if r.backend == defaultBackend && r.memoryMiB == defaultMemoryMiB {
+	if r.backend == defaultBackend && r.memoryMiB == defaultMemoryMiB && !r.virtioExport {
 		return nil
 	}
 	return transaction(db, func(tx *sql.Tx) error {
-		if r.memoryMiB != defaultMemoryMiB {
+		if r.memoryMiB != defaultMemoryMiB || r.virtioExport {
 			if _, err := tx.Exec("CREATE TABLE vm_runtime (id INTEGER PRIMARY KEY CHECK(id=1), backend TEXT NOT NULL, qemu_version TEXT NOT NULL, memory_mib INTEGER NOT NULL CHECK(memory_mib > 0))"); err != nil {
 				return err
 			}
 			if _, err := tx.Exec("INSERT INTO vm_runtime VALUES (1,?,?,?)", r.backend, r.version, r.memoryMiB); err != nil {
 				return err
 			}
-			_, err := tx.Exec("PRAGMA user_version=3")
+			version := "PRAGMA user_version=3"
+			if r.virtioExport {
+				version = "PRAGMA user_version=4"
+			}
+			_, err := tx.Exec(version)
 			return err
 		}
 		if _, err := tx.Exec("CREATE TABLE vm_runtime (id INTEGER PRIMARY KEY CHECK(id=1), backend TEXT NOT NULL, qemu_version TEXT NOT NULL)"); err != nil {

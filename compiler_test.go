@@ -39,7 +39,7 @@ func TestGoCompilerCheckpoint(t *testing.T) {
 		t.Fatalf("build: %s %v", out, err)
 	}
 	h.call(t, 0, "--timeout", "120", "init", "--backend", backend, "--kernel", filepath.Join(guest, "Image"),
-		"--initrd", filepath.Join(guest, "initrd.gz"), "--workspace-tar", archive, "--memory-mib", "1024")
+		"--initrd", filepath.Join(guest, "initrd.gz"), "--workspace-tar", archive, "--memory-mib", "1024", "--export-transport", "virtio")
 	var info struct {
 		Memory int64 `json:"memory_mib"`
 	}
