@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -158,8 +159,8 @@ func adopt(db *sql.DB, parent, child, receipt string) (head, error) {
 	return next, err
 }
 
-func commitTurn(db *sql.DB, prev head, image string) (head, error) {
-	res, err := db.Exec("UPDATE branches SET image=?, revision=revision+1 WHERE id=? AND revision=? AND image=?", image, prev.id, prev.revision, prev.image)
+func commitTurn(ctx context.Context, db *sql.DB, prev head, image string) (head, error) {
+	res, err := db.ExecContext(ctx, "UPDATE branches SET image=?, revision=revision+1 WHERE id=? AND revision=? AND image=?", image, prev.id, prev.revision, prev.image)
 	if err != nil {
 		return head{}, err
 	}

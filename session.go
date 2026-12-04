@@ -180,9 +180,8 @@ func session(dir string, db *sql.DB, name string, timeout, wait time.Duration, i
 		return 1, errors.New("cannot commit an empty session")
 	}
 	// Hold a worker only after the first command request.
-	deadline, _ := ctx.Deadline()
 	status := 0
-	receipt, err := editWorkspace(dir, db, name, "", deadline, wait, nil, func(v *vm) (bool, error) {
+	receipt, err := editWorkspace(ctx, dir, db, name, "", wait, nil, func(v *vm) (bool, error) {
 		state := emptySession
 		// A restored worker starts with the branch tag at its entry checkpoint.
 		// An exec establishes a new baseline for the next group of trials.

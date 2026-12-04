@@ -80,7 +80,9 @@ func initStore(dir, kernel, initrd, backend, transport string, slots int, memory
 	if err := runTool("qemu-img", "create", "-q", "-f", "qcow2", filepath.Join(staging, image), "32M"); err != nil {
 		return err
 	}
-	if err := withVM(staging, image, profile, false, time.Now().Add(timeout), nil, nil, func(v *vm) error {
+	ctx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	if err := withVM(ctx, staging, image, profile, false, nil, nil, func(v *vm) error {
 		profile.version = v.observed.version
 		if profile.virtioExport {
 			status, diagnostic, err := v.execute(findExportPort)
@@ -164,9 +166,9 @@ func tryLease(slots []string) (*os.File, error) {
 }
 
 // A waiter owns no slot or checkpoint. Only lock acquisition admits the VM.
-func lease(dir string, wait time.Duration, deadline time.Time) (*os.File, error) {
-	if !time.Now().Before(deadline) {
-		return nil, context.DeadlineExceeded
+func lease(ctx context.Context, dir string, wait time.Duration) (*os.File, error) {
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	slots, err := filepath.Glob(filepath.Join(dir, "locks", "slot-*"))
 	if err != nil {
@@ -176,7 +178,7 @@ func lease(dir string, wait time.Duration, deadline time.Time) (*os.File, error)
 		return nil, errors.New("store has no execution slots")
 	}
 	end := time.Now().Add(wait)
-	if deadline.Before(end) {
+	if deadline, ok := ctx.Deadline(); ok && deadline.Before(end) {
 		end = deadline
 	}
 	interval := min(50*time.Millisecond, max(time.Nanosecond, wait/4))
@@ -189,12 +191,34 @@ func lease(dir string, wait time.Duration, deadline time.Time) (*os.File, error)
 		if remaining <= 0 {
 			return nil, errCapacity
 		}
-		time.Sleep(min(remaining, interval))
+		select {
+		case <-ctx.Done():
+			if errors.Is(ctx.Err(), context.DeadlineExceeded) {
+				return nil, errCapacity
+			}
+			return nil, ctx.Err()
+		case <-time.After(min(remaining, interval)):
+		}
 		if !time.Now().Before(end) {
 			return nil, errCapacity
 		}
 	}
 }
+func checkpointReadLock(ctx context.Context, dir string) (*os.File, error) {
+	path := filepath.Join(dir, "locks", "gc")
+	for {
+		lock, err := lockFile(path, syscall.LOCK_SH|syscall.LOCK_NB)
+		if !errors.Is(err, syscall.EWOULDBLOCK) {
+			return lock, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		case <-time.After(20 * time.Millisecond):
+		}
+	}
+}
+
 func collect(dir string, db *sql.DB) (int, error) {
 	l, err := lockFile(filepath.Join(dir, "locks", "gc"), syscall.LOCK_EX)
 	if err != nil {
@@ -246,7 +270,7 @@ type turnResult struct {
 
 // editWorkspace publishes exactly one checkpoint if work requests a commit.
 // Commands within an edit share a private VM. The original head stays visible until CAS.
-func editWorkspace(dir string, db *sql.DB, name, expected string, deadline time.Time, wait time.Duration, exportPort *os.File, work func(*vm) (bool, error)) (*string, error) {
+func editWorkspace(ctx context.Context, dir string, db *sql.DB, name, expected string, wait time.Duration, exportPort *os.File, work func(*vm) (bool, error)) (*string, error) {
 	if wait > 0 && expected == "" {
 		h, err := lookup(db, name)
 		if err != nil {
@@ -254,12 +278,12 @@ func editWorkspace(dir string, db *sql.DB, name, expected string, deadline time.
 		}
 		expected = h.receipt()
 	}
-	slot, err := lease(dir, wait, deadline)
+	slot, err := lease(ctx, dir, wait)
 	if err != nil {
 		return nil, err
 	}
 	defer slot.Close()
-	lock, err := lockFile(filepath.Join(dir, "locks", "gc"), syscall.LOCK_SH)
+	lock, err := checkpointReadLock(ctx, dir)
 	if err != nil {
 		return nil, err
 	}
@@ -271,8 +295,8 @@ func editWorkspace(dir string, db *sql.DB, name, expected string, deadline time.
 	if expected != "" && prev.receipt() != expected {
 		return nil, errHeadMoved
 	}
-	if !time.Now().Before(deadline) {
-		return nil, context.DeadlineExceeded
+	if err := ctx.Err(); err != nil {
+		return nil, err
 	}
 	id, err := randomID()
 	if err != nil {
@@ -295,11 +319,11 @@ func editWorkspace(dir string, db *sql.DB, name, expected string, deadline time.
 	if runtime.GOOS == "darwin" {
 		flag = "-c"
 	}
-	if err := runTool("cp", flag, filepath.Join(dir, prev.image), target); err != nil {
+	if err := runToolContext(ctx, "cp", flag, filepath.Join(dir, prev.image), target); err != nil {
 		return nil, err
 	}
 	var publish bool
-	err = withVM(dir, image, profile, true, deadline, []*os.File{slot, lock}, exportPort, func(v *vm) error {
+	err = withVM(ctx, dir, image, profile, true, []*os.File{slot, lock}, exportPort, func(v *vm) error {
 		var err error
 		publish, err = work(v)
 		if err != nil || !publish {
@@ -317,8 +341,11 @@ func editWorkspace(dir string, db *sql.DB, name, expected string, deadline time.
 		if err = syncPath(dir); err != nil {
 			return nil, err
 		}
+		if err := ctx.Err(); err != nil {
+			return nil, err
+		}
 		gcOnly = true
-		current, err := commitTurn(db, prev, image)
+		current, err := commitTurn(ctx, db, prev, image)
 		if err != nil {
 			gcOnly = !errors.Is(err, errHeadMoved)
 			return nil, err
@@ -332,7 +359,9 @@ func editWorkspace(dir string, db *sql.DB, name, expected string, deadline time.
 func turn(dir string, db *sql.DB, name, command string, input []byte, timeout, wait time.Duration) (turnResult, error) {
 	var result turnResult
 	start := time.Now()
-	receipt, err := editWorkspace(dir, db, name, "", start.Add(timeout), wait, nil, func(v *vm) (bool, error) {
+	ctx, cancel := context.WithDeadline(context.Background(), start.Add(timeout))
+	defer cancel()
+	receipt, err := editWorkspace(ctx, dir, db, name, "", wait, nil, func(v *vm) (bool, error) {
 		var err error
 		result.status, result.response, err = v.executeWithInput(command, input)
 		result.GuestMS = millis(start)

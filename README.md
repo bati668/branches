@@ -28,6 +28,22 @@ review=$(jq -er .receipt review.json)
 
 Use the receipt emitted by the successful test. A later `head` lookup can identify a generation that nobody tested. A receipt identifies local state and conveys no access rights or certification of test coverage.
 
+## Race several edits against one test
+
+A coding agent can try several fixes from the same running test server. Fork once to keep the parent available for review, then give `race` the candidate shell commands and a shared acceptance test.
+
+```sh
+./branches fork main proposed
+./branches race --parallel 2 --test 'grep -qx 42 answer' proposed \
+  'echo 41 > answer' 'echo 42 > answer' > winner.json
+jq '{candidate, branch, receipt}' winner.json
+./branches adopt main proposed --at "$(jq -er .receipt winner.json)"
+```
+
+Each candidate starts in a private VM at the same generation. The first candidate observed to exit zero on both the edit and the test reserves publication. The command cancels its peers, saves the winner, and joins the workers before returning its one-based candidate number and receipt. The test's own guest changes are included. If every candidate fails, the branch keeps its starting state. A concurrent change to the target prevents publication. Supply `--at RECEIPT` to bind the start to an earlier observation.
+
+The default is two workers, bounded by the store's slot count. Choose `--parallel 1` to test in input order. Use `--wait 5s` to wait for a slot held by another caller. VM or admission errors stop an open race. With the Go SDK, `Client.Race(ctx, branch, at, test, parallel, edits...)` returns a `RaceResult` whose `Review` can go directly to `Adopt` or `Export`. A lost acknowledgement requires checking the branch head before retrying.
+
 ## Run on Linux with KVM
 
 On a Linux x86_64 host with an accessible `/dev/kvm`, install `qemu-system-x86_64`, `qemu-img`, curl and bsdtar. Build the amd64 guest and initialize a separate store. The commands below use QEMU's `microvm` machine with one vCPU and 192 MiB of RAM.

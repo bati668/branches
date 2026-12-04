@@ -87,6 +87,25 @@ func Sum64WithSeed(p []byte, seed uint64) uint64 {
 	return d.Sum64()
 }
 EOF`
+	// Measure the first passing edit from the same warmed compiler checkpoint.
+	// Both modes run the upstream suite and the new known-answer test.
+	for _, parallel := range []int{1, 2} {
+		if err := c.Fork(ctx, "main", "race-fix"); err != nil {
+			t.Fatal(err)
+		}
+		at := h.call(t, 0, "head", "race-fix").stdout
+		start := time.Now()
+		win, err := c.Race(ctx, "race-fix", at, spec+"\n"+suite, parallel, bad, good)
+		elapsed := millis(start)
+		if err != nil || win.Candidate != 2 || win.Receipt != h.call(t, 0, "head", "race-fix").stdout {
+			t.Fatalf("xxhash race parallel=%d: %+v %v", parallel, win, err)
+		}
+		t.Logf("xxhash first passing fix parallel=%d elapsed_ms=%.2f", parallel, elapsed)
+		if err := c.Drop(ctx, "race-fix"); err != nil {
+			t.Fatal(err)
+		}
+		h.call(t, 0, "gc")
+	}
 	start := time.Now()
 	review, err := c.Review(ctx, "candidate", func(s *client.Session) error {
 		out, err := s.Trial(spec + "\n" + bad + "\n" + suite)

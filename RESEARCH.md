@@ -1,5 +1,15 @@
 # Research log
 
+## 2026-12-04 · Publishing the first passing edit from a shared checkpoint
+
+**Question.** When an agent has several candidate fixes and a runnable acceptance test, can it try those fixes concurrently, return the first passing checkpoint and release the other VMs before the caller continues? Restore and parallel evaluation are established operations. Modal documents independent sandboxes from a snapshot and Anthropic describes parallel attempts in agent workflows. This experiment measures a local operation that combines selection, conditional publication and cancellation. [Modal snapshots](https://modal.com/docs/guide/sandbox-snapshots) · [Building effective agents](https://www.anthropic.com/research/building-effective-agents)
+
+**Method.** A one-vCPU, 192 MiB guest starts from a checkpoint containing a live counter. Two candidate edits write different values. One sleeps for one second and fails the shared test, the other passes. Three pairs alternate the order of one-worker and two-worker runs. Timing spans CLI launch through durable commit and worker cleanup. A separate test blocks one guest for 60 seconds, checks the winning counter and file, and counts the remaining images and leases. A cold boot, model inference and network calls are outside these measurements.
+
+On an Apple M1 Max with QEMU 9.1.2 ARM64 TCG, the three-pair medians were 1.676 s with one worker and 0.391 s with two. The batch with a 60-second losing candidate returned in 0.415 s. The one-second delay is an experimental control. Independent workloads can have different speedups and use up to twice the active guest memory with two workers.
+
+**Assurance.** Lean proves that an arbitrary sequence of outcomes grants publication authority at most once and that a winner remains selected after any later events. The Go gate is compared against all 256 four-event traces over rejection, two possible winners and an infrastructure failure. VM tests exercise all-rejected rollback, cancellation, branch replacement and conditional adoption of live process state. These checks assume a working QEMU, filesystem and SQLite. [Lean model](formal/Race.lean) · [Go and VM tests](race_test.go)
+
 ## 2026-12-04 · Moving reviewed artifacts over virtio
 
 **Question.** The previous KVM run took 23.22 s to export a 1.1 MB archive over the ISA console. Can a second device reduce end-to-end publication time while retaining the same receipt, archive bytes and integrity checks?

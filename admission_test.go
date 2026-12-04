@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"os"
@@ -88,12 +89,12 @@ func TestAdmissionConformance(t *testing.T) {
 func TestWaitForWorker(t *testing.T) {
 	h := setupVM(t)
 	h.call(t, 0, "fork", "main", "waiting")
-	a, err := lease(h.dir, 0, time.Now().Add(time.Second))
+	a, err := lease(context.Background(), h.dir, 0)
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer a.Close()
-	b, err := lease(h.dir, 0, time.Now().Add(time.Second))
+	b, err := lease(context.Background(), h.dir, 0)
 	if err != nil {
 		t.Fatal(err)
 	}

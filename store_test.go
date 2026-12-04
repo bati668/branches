@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"os"
@@ -45,7 +46,7 @@ func TestLegacyStore(t *testing.T) {
 	if err = fork(db, "main", []string{"child"}); err != nil {
 		t.Fatal(err)
 	}
-	c, err := commitTurn(db, mustHead(t, db, "child"), "tested.qcow2")
+	c, err := commitTurn(context.Background(), db, mustHead(t, db, "child"), "tested.qcow2")
 	if err != nil {
 		t.Fatal(err)
 	}

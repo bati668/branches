@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -224,7 +225,7 @@ func (d *launchDiagnostics) Write(p []byte) (int, error) {
 	return len(p), nil
 }
 
-func withVM(dir, disk string, runtime vmRuntime, resume bool, deadline time.Time, locks []*os.File, exportPort *os.File, fn func(*vm) error) (err error) {
+func withVM(ctx context.Context, dir, disk string, runtime vmRuntime, resume bool, locks []*os.File, exportPort *os.File, fn func(*vm) error) (err error) {
 	p, ok := machineFor(runtime.backend)
 	if !ok {
 		return fmt.Errorf("unknown backend %q", runtime.backend)
@@ -294,12 +295,20 @@ func withVM(dir, disk string, runtime vmRuntime, resume bool, deadline time.Time
 			err = fmt.Errorf("%w: %s", err, message)
 		}
 	}()
+	deadline, _ := ctx.Deadline()
 	if err = serial.SetDeadline(deadline); err != nil {
 		return err
 	}
 	if err = monitor.SetDeadline(deadline); err != nil {
 		return err
 	}
+	// Interrupt an in-flight guest command or snapshot. The supervisor is reaped
+	// before the caller releases its leases and removes the private image.
+	stop := context.AfterFunc(ctx, func() {
+		serial.Close()
+		monitor.Close()
+	})
+	defer stop()
 	v := vm{serial: serial, lines: bufio.NewScanner(serial), enc: json.NewEncoder(monitor), dec: json.NewDecoder(monitor)}
 	v.lines.Buffer(make([]byte, 4096), 2<<20)
 	var hello struct {
@@ -364,7 +373,11 @@ func withVM(dir, disk string, runtime vmRuntime, resume bool, deadline time.Time
 }
 
 func runTool(args ...string) error {
-	cmd := exec.Command(args[0], args[1:]...)
+	return runToolContext(context.Background(), args...)
+}
+
+func runToolContext(ctx context.Context, args ...string) error {
+	cmd := exec.CommandContext(ctx, args[0], args[1:]...)
 	var msg bytes.Buffer
 	cmd.Stderr = &msg
 	if err := cmd.Run(); err != nil {

@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
@@ -8,9 +9,11 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"regexp"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -22,6 +25,8 @@ const usage = `branches [--store PATH] [--timeout SECONDS] COMMAND
   turn [--wait DURATION] [--stdin] [--metrics] NAME SHELL_COMMAND
                                        run and commit a guest command
   session [--wait DURATION] NAME       send JSON exec, trial, commit or abort requests to one VM
+  race [--parallel N] [--wait DURATION] [--at RECEIPT] --test COMMAND NAME EDIT [EDIT ...]
+                                       commit the first candidate that passes
   adopt PARENT CHILD --at RECEIPT      adopt a reviewed checkpoint
   export [--via auto|console|virtio] NAME --at RECEIPT OUTPUT   write /work as a verified tar.gz
   info | head NAME | list | drop NAME ... | gc`
@@ -92,7 +97,7 @@ func runCLI(args []string) (int, error) {
 	}
 	flags := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	var wait time.Duration
-	if cmd == "turn" || cmd == "session" || cmd == "export" {
+	if cmd == "turn" || cmd == "session" || cmd == "export" || cmd == "race" {
 		flags.DurationVar(&wait, "wait", 0, "maximum time to wait for an execution slot")
 	}
 	if cmd == "guest" {
@@ -141,6 +146,28 @@ func runCLI(args []string) (int, error) {
 	defer db.Close()
 	var output any
 	switch cmd {
+	case "race":
+		at := flags.String("at", "", "required starting generation")
+		check := flags.String("test", "", "acceptance command shared by all candidates")
+		parallel := flags.Int("parallel", 2, "maximum concurrent candidates")
+		names, err := operands(flags, args)
+		if err != nil {
+			return 1, err
+		}
+		if len(names) < 2 || strings.TrimSpace(*check) == "" || *parallel < 1 || wait < 0 {
+			return 1, errors.New("race requires NAME, at least one edit, --test COMMAND, positive parallelism and nonnegative wait")
+		}
+		if err := namesValid(names[:1]); err != nil {
+			return 1, err
+		}
+		signals, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		ctx, cancel := context.WithTimeout(signals, timeout)
+		defer cancel()
+		output, err = raceWorkspace(ctx, store, db, names[0], *at, *check, names[1:], *parallel, wait)
+		if err != nil {
+			return 1, err
+		}
 	case "export":
 		at := flags.String("at", "", "generation receipt to export")
 		via := flags.String("via", "auto", "archive transfer route (auto, console or virtio)")

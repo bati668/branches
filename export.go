@@ -2,6 +2,7 @@ package main
 
 import (
 	"bufio"
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/base64"
@@ -176,7 +177,9 @@ func exportWorkspace(dir string, db *sql.DB, name, at, dest, via string, timeout
 		if err != nil {
 			return archiveResult{}, err
 		}
-		deadline := time.Now().Add(timeout)
+		ctx, cancel := context.WithTimeout(context.Background(), timeout)
+		defer cancel()
+		deadline, _ := ctx.Deadline()
 		var result archiveResult
 		bulk, err := selectExportTransport(profile.virtioExport, via)
 		if err != nil {
@@ -185,7 +188,7 @@ func exportWorkspace(dir string, db *sql.DB, name, at, dest, via string, timeout
 		if bulk {
 			result, err = receiveVirtioArchive(out, deadline, func(port *os.File) ([]byte, error) {
 				var response []byte
-				_, err := editWorkspace(dir, db, name, at, deadline, wait, port, func(v *vm) (bool, error) {
+				_, err := editWorkspace(ctx, dir, db, name, at, wait, port, func(v *vm) (bool, error) {
 					status, data, err := v.execute(virtioArchiveScript)
 					if err == nil && status != 0 {
 						err = fmt.Errorf("guest archive exited %d: %s", status, strings.TrimSpace(string(data)))
@@ -196,7 +199,7 @@ func exportWorkspace(dir string, db *sql.DB, name, at, dest, via string, timeout
 				return response, err
 			})
 		} else {
-			_, err = editWorkspace(dir, db, name, at, deadline, wait, nil, func(v *vm) (bool, error) {
+			_, err = editWorkspace(ctx, dir, db, name, at, wait, nil, func(v *vm) (bool, error) {
 				var err error
 				result, err = v.streamWorkspace(out)
 				return false, err
