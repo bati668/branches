@@ -1,3 +1,5 @@
 .branches/
 .guest/
+.branches-kvm/
+.guest-amd64/
 /branches

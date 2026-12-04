@@ -179,7 +179,7 @@ func withVM(dir, disk string, runtime vmRuntime, resume bool, deadline time.Time
 	cmd := exec.Command(exe, "_supervise", strconv.Itoa(len(files)), runtime.backend, "-machine", p.machine, "-accel", p.accel,
 		"-cpu", p.cpu, "-m", "192M", "-smp", "1", "-nodefaults", "-display", "none", "-nic", "none", "-no-reboot", "-S",
 		"-kernel", "Image", "-initrd", "initrd.gz", "-append", "console="+p.console+" quiet panic=-1 rdinit=/init",
-		"-drive", "if=none,id=state,format=qcow2,file="+disk, "-device", p.block+",drive=state",
+		"-drive", "if=none,id=state,format=qcow2,file="+disk, "-device", "virtio-blk-device,drive=state",
 		"-chardev", "socket,id=serial,fd=3", "-serial", "chardev:serial", "-chardev", "socket,id=management,fd=4", "-mon", "chardev=management,mode=control")
 	cmd.Dir = dir
 	cmd.ExtraFiles = files

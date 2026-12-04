@@ -11,19 +11,19 @@ const defaultBackend = "arm64-tcg"
 
 // Each profile fixes the guest ABI and the arguments QEMU uses to construct it.
 type machineProfile struct {
-	arch, accel, machine, cpu, console, block string
+	arch, accel, machine, cpu, console string
 }
 
 func machineFor(backend string) (machineProfile, bool) {
 	switch backend {
 	case defaultBackend:
-		return machineProfile{"aarch64", "tcg", "virt-9.1,gic-version=2", "cortex-a72", "ttyAMA0", "virtio-blk-device"}, true
+		return machineProfile{"aarch64", "tcg", "virt-9.1,gic-version=2", "cortex-a72", "ttyAMA0"}, true
 	case "amd64-tcg", "amd64-kvm":
 		accel := "tcg"
 		if backend == "amd64-kvm" {
 			accel = "kvm"
 		}
-		return machineProfile{"x86_64", accel, "microvm,isa-serial=on", "qemu64", "ttyS0", "virtio-blk-device"}, true
+		return machineProfile{"x86_64", accel, "microvm,isa-serial=on", "qemu64", "ttyS0"}, true
 	default:
 		return machineProfile{}, false
 	}

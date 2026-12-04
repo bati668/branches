@@ -56,41 +56,43 @@ func TestX86Accelerators(t *testing.T) {
 	if err != nil || n < 1 {
 		t.Fatal("invalid pair count")
 	}
-	type series struct {
-		h            harness
-		guest, total []float64
-	}
 	guest := os.Getenv("BRANCHES_GUEST")
 	if guest == "" {
 		t.Fatal("set BRANCHES_GUEST to an amd64 guest")
 	}
-	var arms [2]series
-	names := []string{"amd64-tcg", "amd64-kvm"}
-	for i, name := range names {
-		arms[i].h = setupVMFor(t, guest, name)
+	backends := []string{"amd64-tcg", "amd64-kvm"}
+	var stores [2]harness
+	for i, backend := range backends {
+		stores[i] = setupVMFor(t, guest, backend)
+		stores[i].call(t, 0, "fork", "main", "counter", "hash")
+		t.Logf("%s initial_checkpoint_ms=%.2f", backend, stores[i].initMS)
 	}
 	digest := fmt.Sprintf("%x", sha256.Sum256(make([]byte, 4<<20)))
-	cmd := stepCommand(1) + "; dd if=/dev/zero bs=65536 count=64 2>/dev/null | sha256sum"
-	for pair := 0; pair < n; pair++ {
-		for j := 0; j < 2; j++ {
-			i := (j + pair) % 2
-			s := &arms[i]
-			start := time.Now()
-			r := s.h.call(t, 0, "turn", "--metrics", "main", cmd)
-			total := millis(start)
-			var m turnResult
-			if err := json.Unmarshal([]byte(r.stderr), &m); err != nil || !m.Committed || m.Receipt == nil || r.stdout != fmt.Sprintf("%d\n%s  -", 42+pair, digest) {
-				t.Fatalf("%s invalid result: %+v", names[i], r)
+	for _, work := range []struct{ name, command, suffix string }{
+		{"counter", stepCommand(1), ""},
+		{"hash", stepCommand(1) + "; dd if=/dev/zero bs=65536 count=64 2>/dev/null | sha256sum", "\n" + digest + "  -"},
+	} {
+		var guestMS, totalMS [2][]float64
+		for pair := 0; pair < n; pair++ {
+			for j := 0; j < 2; j++ {
+				i := (j + pair) % 2
+				start := time.Now()
+				r := stores[i].call(t, 0, "turn", "--metrics", work.name, work.command)
+				total := millis(start)
+				var m turnResult
+				if err := json.Unmarshal([]byte(r.stderr), &m); err != nil || !m.Committed || m.Receipt == nil || r.stdout != strconv.Itoa(42+pair)+work.suffix {
+					t.Fatalf("%s %s invalid result: %+v", backends[i], work.name, r)
+				}
+				guestMS[i] = append(guestMS[i], m.GuestMS)
+				totalMS[i] = append(totalMS[i], total)
 			}
-			s.guest = append(s.guest, m.GuestMS)
-			s.total = append(s.total, total)
 		}
-	}
-	for i, s := range arms {
-		s.h.step(t, "main", 0, 41+n)
-		g50, g95 := quantiles(s.guest)
-		t50, t95 := quantiles(s.total)
-		t.Logf("%s pairs=%d init_ms=%.2f guest_ms_p50=%.2f guest_ms_p95=%.2f cli_ms_p50=%.2f cli_ms_p95=%.2f", names[i], n, s.h.initMS, g50, g95, t50, t95)
+		for i, h := range stores {
+			h.step(t, work.name, 0, 41+n)
+			g50, g95 := quantiles(guestMS[i])
+			t50, t95 := quantiles(totalMS[i])
+			t.Logf("%s workload=%s pairs=%d guest_ms_p50=%.2f guest_ms_p95=%.2f cli_ms_p50=%.2f cli_ms_p95=%.2f", backends[i], work.name, n, g50, g95, t50, t95)
+		}
 	}
 }
 

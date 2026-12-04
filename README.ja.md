@@ -69,6 +69,19 @@ go build -o branches .
 
 `experiment` は `changed`、`control` は `baseline` を返します。保存先の既定値は `.branches/` です。`--store PATH` をサブコマンドの前に指定すると別の保存先を使えます。ゲストのシェルはBusyBoxです。デモ用LinuxカーネルとBusyBoxはAlpineの公式配布物から取得し、ビルド前にSHA-256を照合します。取得済みの入力を使う場合は `./branches guest --cache DIR .guest` を実行します。
 
+## LinuxでKVMを使う
+
+x86_64のLinuxホストで `/dev/kvm` を利用できる場合は、QEMUの `microvm` マシンでamd64ゲストを実行できます。ホストに `qemu-system-x86_64` と `qemu-img` を用意し、専用のストアを初期化します。
+
+```sh
+./branches guest --arch amd64 .guest-amd64
+./branches --store .branches-kvm init --backend amd64-kvm \
+  --kernel .guest-amd64/Image --initrd .guest-amd64/initrd.gz
+./branches --store .branches-kvm turn main 'uname -m'
+```
+
+ソフトウェアエミュレーションで同じゲストを使う場合は、別のストアを `--backend amd64-tcg` で初期化します。x86ストアにはバックエンドとQEMUのバージョンを保存し、復元前にCPUアーキテクチャ、KVMの有効状態、QEMUのビルドが一致することを検査します。ホスト更新時にはチェックポイントを作成したQEMUを保持してください。既存のARM64ストアは従来の `virt-9.1` で復元できます。[QEMUのmicrovm仕様](https://www.qemu.org/docs/master/system/i386/microvm.html)
+
 ## 自分のリポジトリで試す
 
 ```sh
@@ -121,10 +134,10 @@ Lean 4.13.0で `BRANCHES_LEAN=1 go test -count=1 -v -run TestLeanConformance .` 
 
 ## 適用範囲と次の実験
 
-このバージョンは、信頼できる利用者がローカルで状態管理を検証するための研究用実装です。ゲストに仮想NICやホスト共有ディレクトリを接続しません。QEMU TCGによるCPUエミュレーションを使用しており、敵対的コードを扱うマルチテナントサービスの隔離保証は対象外です。ホスト上のストアとチェックポイントは信頼できる所有者が管理します。VMイメージには親のメモリが含まれるため、親に入れた秘密も子が引き継ぎます。[QEMUのセキュリティモデル](https://www.qemu.org/docs/master/system/security.html)
+このバージョンは、信頼できる利用者がローカルで状態管理を検証するための研究用実装です。ゲストに仮想NICやホスト共有ディレクトリを接続しません。CPU実行にはQEMUのTCGまたはLinux KVMを使います。敵対的コードを扱うマルチテナントサービスの隔離保証は未検証です。ホスト上のストアとチェックポイントは信頼できる所有者が管理します。VMイメージには親のメモリが含まれるため、親に入れた秘密も子が引き継ぎます。[QEMUのセキュリティモデル](https://www.qemu.org/docs/master/system/security.html)
 
 2つの実行枠で4枝が4回ずつ呼び出した実験では、250 ms間隔ではセッションを保持する方が速く、750 ms間隔では毎回確定して解放する方が速くなりました。各条件は5組の実測です。リクエストの到着頻度やVMの復元時間が異なれば、結果も変わります。Kubernetesのwarm poolとの比較は今後の検証項目です。[実験条件と計測表](RESEARCH.md#2026-12-04--four-branches-sharing-two-workers)
 
-本番用バックエンドの候補はLinux KVMとFirecrackerです。導入時にはゲストごとの権限・CPU・メモリ上限、分岐後のIDと乱数の独立性を検証します。複数ホストへの拡張では、同じチェックポイントをキャッシュしたワーカーへの配置、ワーカー喪失時の復旧、古い実行世代からの書き込み拒否を検証します。単一ホストの一括登録の速さから、分散環境の起動スループットを推定することはできません。
+KVMを本番で使うための検証項目には、ゲストごとの権限・CPU・メモリ上限、分岐後のIDと乱数の独立性があります。Firecrackerとの比較も今後の課題です。複数ホストへの拡張では、同じチェックポイントをキャッシュしたワーカーへの配置、ワーカー喪失時の復旧、古い実行世代からの書き込み拒否を検証します。単一ホストの一括登録の速さから、分散環境の起動スループットを推定することはできません。
 
 このソースコードはMITライセンスです。QEMU、Linux、BusyBoxはそれぞれのライセンスに従います。

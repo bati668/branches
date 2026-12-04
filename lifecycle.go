@@ -27,6 +27,9 @@ func initStore(dir, kernel, initrd, backend string, slots int, timeout time.Dura
 	if _, ok := machineFor(backend); !ok {
 		return fmt.Errorf("unknown backend %q", backend)
 	}
+	if backend == "amd64-kvm" && runtime.GOOS != "linux" {
+		return errors.New("amd64-kvm requires an x86 Linux host with access to /dev/kvm")
+	}
 	profile := vmRuntime{backend: backend}
 	if kernel == "" || initrd == "" || slots < 1 || slots > 256 {
 		return errors.New("init requires --kernel, --initrd and 1…256 execution slots")

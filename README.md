@@ -28,6 +28,19 @@ review=$(jq -er .receipt review.json)
 
 Use the receipt emitted by the successful test. A later `head` lookup can identify a generation that nobody tested. A receipt identifies local state and conveys no access rights or certification of test coverage.
 
+## Run on Linux with KVM
+
+On a Linux x86_64 host with an accessible `/dev/kvm`, install `qemu-system-x86_64`, `qemu-img`, curl and bsdtar. Build the amd64 guest and initialize a separate store. The commands below use QEMU's `microvm` machine with one vCPU and 192 MiB of RAM.
+
+```sh
+./branches guest --arch amd64 .guest-amd64
+./branches --store .branches-kvm init --backend amd64-kvm \
+  --kernel .guest-amd64/Image --initrd .guest-amd64/initrd.gz
+./branches --store .branches-kvm turn main 'uname -m'
+```
+
+Choose `amd64-tcg` at initialization to run this guest under software emulation. Each x86 store records its backend and QEMU version, including the package build string reported by QEMU. The CLI checks the running emulator's target, KVM status and version before loading a checkpoint. Keep that QEMU build available when upgrading a host. Existing ARM64 stores continue to use their versioned `virt-9.1` machine. [QEMU microvm machine](https://www.qemu.org/docs/master/system/i386/microvm.html)
+
 ## Use Branches from a Go app
 
 After initializing a store, run the example repair client. It forks both candidates, runs each edit and its test in a private VM, and adopts the first passing generation. The example removes its candidate names after adoption.
@@ -135,6 +148,6 @@ On Apple Silicon with QEMU TCG, the Go CLI adopted a reviewed checkpoint in **7.
 
 ## Scope
 
-Branches currently runs offline on one host using QEMU TCG. It is a prototype for trusted local experiments. The guest has no virtual NIC or shared host directory. A snapshot contains the parent's memory, including any secrets loaded before the fork. Hostile multi-tenant isolation, external side effects and distributed worker recovery require separate mechanisms. [QEMU security model](https://www.qemu.org/docs/master/system/security.html)
+Branches runs offline on one host using QEMU with TCG or Linux KVM. It is a prototype for trusted local experiments. The guest has no virtual NIC or shared host directory. A snapshot contains the parent's memory, including any secrets loaded before the fork. Hostile multi-tenant isolation, external side effects and distributed worker recovery require separate mechanisms. [QEMU security model](https://www.qemu.org/docs/master/system/security.html)
 
 The project is MIT licensed. Linux, BusyBox and QEMU retain their own licenses.
