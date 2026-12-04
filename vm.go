@@ -149,7 +149,7 @@ func supervise(args []string) error {
 	return cmd.Wait()
 }
 
-func withVM(dir, disk string, resume bool, timeout time.Duration, locks []*os.File, fn func(*vm) error) error {
+func withVM(dir, disk string, resume bool, deadline time.Time, locks []*os.File, fn func(*vm) error) error {
 	serial, sfd, err := channel()
 	if err != nil {
 		return err
@@ -192,7 +192,6 @@ func withVM(dir, disk string, resume bool, timeout time.Duration, locks []*os.Fi
 			cmd.Wait()
 		}
 	}()
-	deadline := time.Now().Add(timeout)
 	if err = serial.SetDeadline(deadline); err != nil {
 		return err
 	}

@@ -20,6 +20,7 @@ const usage = `branches [--store PATH] [--timeout SECONDS] COMMAND
   init --kernel IMAGE --initrd INITRD [--max-active N]
   fork PARENT NAME [NAME ...]          create dormant branches
   turn [--stdin] [--metrics] NAME SHELL_COMMAND  run and commit a guest command
+  session NAME                         run interactive JSON commands in one VM
   adopt PARENT CHILD --at RECEIPT      adopt a reviewed checkpoint
   head NAME | list | drop NAME ... | gc`
 
@@ -117,6 +118,14 @@ func runCLI(args []string) (int, error) {
 	defer db.Close()
 	var output any
 	switch cmd {
+	case "session":
+		if len(args) != 1 {
+			return 1, errors.New("session requires one branch name")
+		}
+		if err := namesValid(args); err != nil {
+			return 1, err
+		}
+		return session(store, db, args[0], timeout, os.Stdin, os.Stdout)
 	case "turn":
 		withInput := flags.Bool("stdin", false, "pass up to 8 MiB of standard input to the guest command")
 		metrics := flags.Bool("metrics", false, "emit timing and receipt on stderr")

@@ -1,5 +1,30 @@
 # Research log
 
+## 2026-12-04 · Four adaptive tool calls in one VM
+
+A coding agent inspects a file, edits it, reads a test result and decides whether to keep the change. Forking a checkpoint is already cheap in Branches, but each `turn` restores and saves a VM. We tested whether a caller could keep the candidate private while reading intermediate results, then pay for one checkpoint at the end. Modal provides multiple `exec` calls on a sandbox, and Cloudflare documents running commands in sandbox containers. The design we evaluated combines interactive execution with an explicit checkpoint commit and adoption of that exact generation. [Modal commands](https://modal.com/docs/guide/sandbox-spawn) · [Cloudflare Sandboxes](https://developers.cloudflare.com/sandbox/)
+
+**Method.** Two branches start from the same saved Linux process holding the value 41 in memory. A client sends four increments through a FIFO, checks each reply, and waits for it before issuing the next call. One branch uses four independent durable turns. The other holds one VM until the client commits. After timing both paths, the test restores each checkpoint and verifies 45. The order alternates across 20 pairs. Measurements include CLI startup and shutdown in both total times. Branch creation, later verification and GC fall outside those intervals. The host uses Apple Silicon, APFS and QEMU 9.1.2 TCG with a 1-vCPU, 192 MiB ARM64 guest. Percentiles use nearest rank. [Go benchmark](session_test.go)
+
+| Interval | Samples | p50 | p95 |
+| --- | ---: | ---: | ---: |
+| Four durable turns, launch through final exit | 20 | 1,199.53 ms | 1,333.94 ms |
+| Four session calls and one commit, launch through exit | 20 | 383.59 ms | 417.37 ms |
+| Session launch through first result | 20 | 228.10 ms | 257.51 ms |
+| Each subsequent request through result | 60 | 24.89 ms | 27.31 ms |
+| Commit request through CLI exit | 20 | 77.99 ms | 102.82 ms |
+
+The session reduced median elapsed time by 68% in this workload. A crash before commit loses all four tentative increments. Independent turns preserve each successful increment. The session consumes one execution slot while the caller considers a result. The benchmark includes no model or human deliberation and measures one active branch at a time.
+
+**Quality loop.** Lean proves seven properties of the four-state protocol, including terminal-state absorption, private successful calls and the condition for publication. The checker compares every state/event pair against Go. SQLite performs the final compare-and-swap. Real guest tests check that a concurrent fork reads the original counter, a committed receipt can be adopted, failed or disconnected clients leave the durable head alone, a competing writer survives, and slots become available after abort or client death. The model covers the decision to publish. Disk synchronization, the database and VM restoration are exercised by integration tests. A client can lose the final acknowledgement after a successful commit. [Lean model](formal/Session.lean) · [Go and VM checks](session_test.go)
+
+```sh
+BRANCHES_LEAN=1 go test -count=1 -v -run TestSessionConformance .
+BRANCHES_GUEST=.guest BRANCHES_SAMPLES=20 go test -count=1 -v -run TestSessionLatency .
+```
+
+**Next experiment.** Introduce measured inter-call delays and concurrent branches under a fixed worker cap. Report admission failures, completed tasks per second, end-to-end p95 and peak resident memory. Those measurements determine when keeping a worker between calls helps the whole workload.
+
 ## 2026-12-04 · Go port and upstream repair
 
 The CLI, QEMU supervisor, guest builder, SQLite transitions, differential checker and benchmarks now use Go. The VM wire format, SQLite schema and receipt format are compatible with commit 80a359e. In an upgrade exercise, that revision booted a Linux guest, saved a process holding 41 and forked a candidate. The Go CLI resumed the candidate, changed the live value to 42, adopted it, and read back 42 and the original file from the parent.

@@ -57,7 +57,7 @@ func initStore(dir, kernel, initrd string, slots int, timeout time.Duration) err
 	if err := runTool("qemu-img", "create", "-q", "-f", "qcow2", filepath.Join(staging, image), "32M"); err != nil {
 		return err
 	}
-	if err := withVM(staging, image, false, timeout, nil, func(v *vm) error {
+	if err := withVM(staging, image, false, time.Now().Add(timeout), nil, func(v *vm) error {
 		if err := v.simple("stop"); err != nil {
 			return err
 		}
@@ -169,32 +169,33 @@ type turnResult struct {
 	Receipt   *string `json:"receipt"`
 }
 
-func turn(dir string, db *sql.DB, name, command string, input []byte, timeout time.Duration) (result turnResult, err error) {
-	start := time.Now()
+// editWorkspace publishes exactly one checkpoint if work requests a commit.
+// Commands within an edit share a private VM. The original head stays visible until CAS.
+func editWorkspace(dir string, db *sql.DB, name string, deadline time.Time, work func(*vm) (bool, error)) (*string, error) {
 	slot, err := lease(dir)
 	if err != nil {
-		return result, err
+		return nil, err
 	}
 	defer slot.Close()
 	lock, err := lockFile(filepath.Join(dir, "locks", "gc"), syscall.LOCK_SH)
 	if err != nil {
-		return result, err
+		return nil, err
 	}
 	defer lock.Close()
 	prev, err := lookup(db, name)
 	if err != nil {
-		return result, err
+		return nil, err
 	}
 	id, err := randomID()
 	if err != nil {
-		return result, err
+		return nil, err
 	}
 	image := id + ".qcow2"
 	target := filepath.Join(dir, image)
 	// On an ambiguous DB error leave the image for gc, which consults durable heads.
 	gcOnly := false
 	defer func() {
-		if !result.Committed && !gcOnly {
+		if !gcOnly {
 			os.Remove(target)
 		}
 	}()
@@ -203,13 +204,13 @@ func turn(dir string, db *sql.DB, name, command string, input []byte, timeout ti
 		flag = "-c"
 	}
 	if err := runTool("cp", flag, filepath.Join(dir, prev.image), target); err != nil {
-		return result, err
+		return nil, err
 	}
-	err = withVM(dir, image, true, timeout, []*os.File{slot, lock}, func(v *vm) error {
+	var publish bool
+	err = withVM(dir, image, true, deadline, []*os.File{slot, lock}, func(v *vm) error {
 		var err error
-		result.status, result.response, err = v.executeWithInput(command, input)
-		result.GuestMS = millis(start)
-		if err != nil || result.status != 0 {
+		publish, err = work(v)
+		if err != nil || !publish {
 			return err
 		}
 		if err = v.simple("stop"); err != nil {
@@ -221,25 +222,38 @@ func turn(dir string, db *sql.DB, name, command string, input []byte, timeout ti
 		return v.snapshot("savevm branch")
 	})
 	if err != nil {
-		return result, err
+		return nil, err
 	}
-	if result.status == 0 {
+	if publish {
 		if err = syncPath(target); err != nil {
-			return result, err
+			return nil, err
 		}
 		if err = syncPath(dir); err != nil {
-			return result, err
+			return nil, err
 		}
 		gcOnly = true
 		current, err := commitTurn(db, prev, image)
 		if err != nil {
 			gcOnly = !errors.Is(err, errHeadMoved)
-			return result, err
+			return nil, err
 		}
 		receipt := current.receipt()
-		result.Receipt = &receipt
-		result.Committed = true
+		return &receipt, nil
 	}
+	return nil, nil
+}
+
+func turn(dir string, db *sql.DB, name, command string, input []byte, timeout time.Duration) (turnResult, error) {
+	var result turnResult
+	start := time.Now()
+	receipt, err := editWorkspace(dir, db, name, start.Add(timeout), func(v *vm) (bool, error) {
+		var err error
+		result.status, result.response, err = v.executeWithInput(command, input)
+		result.GuestMS = millis(start)
+		return result.status == 0, err
+	})
+	result.Receipt = receipt
+	result.Committed = receipt != nil
 	result.TotalMS = millis(start)
-	return result, nil
+	return result, err
 }

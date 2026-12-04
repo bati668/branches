@@ -28,6 +28,26 @@ review=$(jq -er .receipt review.json)
 
 Use the receipt emitted by the successful test. A later `head` lookup can identify a generation that nobody tested. A receipt identifies local state and conveys no access rights or certification of test coverage.
 
+## Inspect, edit and test in one VM
+
+Use `session` when the next tool call depends on the previous result. Each line on stdin is a JSON request. Each completed command emits one JSON line on stdout, so a client can read the result and decide what to send next. The VM shares files and live processes across calls. Each call starts a fresh shell in the guest's working directory.
+
+```sh
+./branches fork main trial
+./branches session trial > trial.ndjson <<'JSON'
+{"op":"exec","command":"printf 42 > answer"}
+{"op":"exec","command":"cat answer"}
+{"op":"exec","command":"test \"$(cat answer)\" = 42"}
+{"op":"commit"}
+JSON
+review=$(jq -er 'select(.event == "committed").receipt' trial.ndjson)
+./branches adopt main trial --at "$review"
+```
+
+The `cat` request returns `{"event":"result","status":0,"output_b64":"NDI="}`. Decode `output_b64` to get the combined stdout and stderr bytes. Only `committed` carries a durable receipt. A nonzero command emits its result followed by `aborted` and exits with the command's status. Send `{"op":"abort"}` to discard voluntarily. Closing stdin before commit, malformed input, or a concurrent writer winning the commit leaves this session's changes unpublished. If the client disconnects after sending commit, the acknowledgement can be lost even when the write succeeds.
+
+The first `exec` acquires one execution slot and keeps it between results. Commit before a long model or human wait to release that slot. The global `--timeout SECONDS` bounds protocol waits and VM I/O (default 60 seconds). A dormant branch keeps its checkpoint without holding a worker.
+
 ## Try a fix from your own checkout
 
 Pass a Git archive through standard input to seed the guest. The archive contains the tracked tree at the specified commit. The host repository and its credentials stay outside the VM unless included in the archive itself.
@@ -47,6 +67,7 @@ The demo guest includes BusyBox. Projects requiring additional compilers or inte
 | --- | --- |
 | `fork parent a b …` | Record the parent's identity, generation and checkpoint for each new name in one transaction. |
 | `turn --metrics a 'command'` | Resume a private copy, run a shell, save a checkpoint and publish its receipt on success. An unsuccessful turn leaves the previous checkpoint available. |
+| `session a` | Resume once, return each command's result immediately, then publish a single checkpoint on explicit commit. |
 | `adopt parent a --at RECEIPT` | Check the candidate and its fork point in one SQLite write transaction. Advance the parent's generation and point it at the reviewed checkpoint. Other branches keep their own heads. |
 | `head a` / `list` | Inspect a generation receipt or list branch names and checkpoint files. |
 | `drop a b` / `gc` | Discard names, then reclaim checkpoints no longer referenced by any branch. |
@@ -56,13 +77,15 @@ The demo guest includes BusyBox. Projects requiring additional compilers or inte
 ## Verify a change
 
 ```sh
-BRANCHES_LEAN=1 go test -count=1 -v -run TestLeanConformance .          # lean on PATH, version pinned in lean-toolchain
-BRANCHES_GUEST=.guest go test -count=1 -v -run TestVMLifecycle .
+BRANCHES_LEAN=1 go test -count=1 -v -run 'Test(Lean|Session)Conformance' .  # lean on PATH, version pinned in lean-toolchain
+BRANCHES_GUEST=.guest go test -count=1 -v -run 'Test(VMLifecycle|InteractiveSession|SessionAdmission)' .
 ```
 
 CI checks the Lean theorems, compares model decisions with the production SQLite update, and runs the Linux guest test. The guest test forks a running FIFO reader that holds a counter in its process memory, races two adoption requests, drops the candidates, collects unused images and reads the winning counter from the parent.
 
-## Measured selection cost
+## Measured latency
+
+Four short tool calls on one branch took **383.59 ms at p50** with one session commit and **1,199.53 ms** with a durable checkpoint after every call. Subsequent results in the open session arrived in 24.89 ms at p50 and 27.31 ms at p95. The first result, including CLI launch and VM restore, took 228.10 ms at p50. Both paths restored the same final process counter. [Method and tradeoff](RESEARCH.md) · [Reproduce](session_test.go)
 
 On Apple Silicon with QEMU TCG, the Go CLI adopted a reviewed checkpoint in **7.29 ms at p50** (7.71 ms at p95). Replaying the same 4 MiB hashing command and saving its state took 386.49 ms at p50 (428.56 ms at p95). The 20 paired samples include CLI startup and exclude candidate preparation. [Method](RESEARCH.md) · [Reproduce](integration_test.go)
 
