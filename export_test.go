@@ -145,6 +145,7 @@ func TestReviewedWorkspaceExport(t *testing.T) {
 		t.Fatal(err, string(out))
 	}
 	h.call(t, 0, "init", "--backend", backend, "--kernel", filepath.Join(guest, "Image"), "--initrd", filepath.Join(guest, "initrd.gz"))
+	h.call(t, 0, "fork", "main", "empty")
 	previous := h.call(t, 0, "head", "main").stdout
 	spec := "set -e; mkdir empty; ln -s binary link; dd if=/dev/urandom of=binary bs=65536 count=17 2>/dev/null; chmod 755 binary; sha256sum binary"
 	review := h.call(t, 0, "turn", "--metrics", "main", spec)
@@ -216,4 +217,58 @@ func TestReviewedWorkspaceExport(t *testing.T) {
 		t.Fatal("published stale output", err)
 	}
 	t.Logf("backend=%s verified_export_bytes=%d cli_ms=%.2f", backend, len(b), elapsed)
+	// Stop the export's private QEMU at launch, after the receipt check and
+	// image copy. Reuse the branch name before letting that VM produce bytes.
+	h.call(t, 0, "fork", "main", "pinned")
+	at := h.call(t, 0, "head", "pinned").stdout
+	profile, _ := machineFor(backend)
+	exe := "qemu-system-" + profile.arch
+	real, err := exec.LookPath(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ready, release := filepath.Join(root, "selected"), filepath.Join(root, "release")
+	wrapper := "#!/bin/sh\n: > \"$SELECTED\"\nwhile [ ! -e \"$RELEASE\" ]; do sleep 0.05; done\nexec \"$REAL_QEMU\" \"$@\"\n"
+	if err := os.WriteFile(filepath.Join(root, exe), []byte(wrapper), 0700); err != nil {
+		t.Fatal(err)
+	}
+	pinned := filepath.Join(root, "pinned.tar.gz")
+	cmd := h.command("--timeout", "180", "export", "pinned", "--at", at, pinned)
+	cmd.Env = append(os.Environ(), "PATH="+root+string(os.PathListSeparator)+os.Getenv("PATH"), "SELECTED="+ready, "RELEASE="+release, "REAL_QEMU="+real)
+	var diagnostics bytes.Buffer
+	cmd.Stderr = &diagnostics
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if cmd.ProcessState == nil {
+			os.WriteFile(release, nil, 0600)
+			cmd.Process.Kill()
+			cmd.Wait()
+		}
+	})
+	end := time.Now().Add(15 * time.Second)
+	for {
+		if _, err := os.Stat(ready); err == nil {
+			break
+		}
+		if time.Now().After(end) {
+			t.Fatal("export never reached QEMU launch")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	h.call(t, 0, "drop", "pinned")
+	h.call(t, 0, "fork", "empty", "pinned")
+	if err := os.WriteFile(release, nil, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Wait(); err != nil {
+		t.Fatal(err, diagnostics.String())
+	}
+	st, err := os.Stat(pinned)
+	if err != nil || st.Size() <= 1<<20 {
+		t.Fatal("export selected the empty replacement", st, err)
+	}
+	h.call(t, 1, "export", "pinned", "--at", at, stale)
+	h.call(t, 0, "turn", "pinned", "test ! -e binary")
 }

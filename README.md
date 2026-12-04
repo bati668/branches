@@ -44,7 +44,7 @@ Choose `amd64-tcg` at initialization to run this guest under software emulation.
 
 ## Use Branches from a Go app
 
-After initializing a store, run the example repair client. It forks both candidates, runs each edit and its test in a private VM, and adopts the first passing generation. The example removes its candidate names after adoption.
+After initializing a store, run the example repair client. It forks both candidates, runs each edit and its test in a private VM, and adopts the first passing generation. The example removes its candidate names after adoption. Pass `-export accepted.tar.gz` to also write the winning candidate's workspace to the host.
 
 ```sh
 go run ./examples/review -bin ./branches -store .branches \

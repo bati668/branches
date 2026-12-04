@@ -15,7 +15,7 @@ import (
 	"github.com/bati668/branches/client"
 )
 
-func selectCandidate(ctx context.Context, c client.Client, parent, test string, edits []string) error {
+func selectCandidate(ctx context.Context, c client.Client, parent, test, archive string, edits []string) error {
 	prefix := "review-" + rand.Text()
 	names := make([]string, len(edits))
 	for i := range names {
@@ -45,6 +45,11 @@ func selectCandidate(ctx context.Context, c client.Client, parent, test string, 
 			receipt, err = c.Adopt(ctx, parent, review)
 			if err == nil {
 				fmt.Printf("adopted candidate %d into %s at %s\n", i+1, parent, receipt)
+				if archive != "" {
+					if err := c.Export(ctx, review, archive); err != nil {
+						return fmt.Errorf("export adopted candidate: %w (candidates retained: %s)", err, strings.Join(names, ", "))
+					}
+				}
 				return c.Drop(ctx, names...)
 			}
 		}
@@ -61,6 +66,7 @@ func main() {
 	store := flag.String("store", ".branches", "initialized store")
 	parent := flag.String("parent", "main", "branch to update")
 	test := flag.String("test", "", "guest shell command that must succeed")
+	archive := flag.String("export", "", "write the successful candidate's /work to a new tar.gz file")
 	flag.Parse()
 	if *test == "" || flag.NArg() == 0 {
 		fmt.Fprintln(os.Stderr, "usage: review -test GUEST_TEST [options] GUEST_EDIT [GUEST_EDIT ...]")
@@ -69,7 +75,7 @@ func main() {
 	ctx, cancel := signal.NotifyContext(context.Background(), os.Interrupt)
 	defer cancel()
 	c := client.Client{Binary: *binary, Store: *store, Wait: 2 * time.Second}
-	if err := selectCandidate(ctx, c, *parent, *test, flag.Args()); err != nil {
+	if err := selectCandidate(ctx, c, *parent, *test, *archive, flag.Args()); err != nil {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(1)
 	}
