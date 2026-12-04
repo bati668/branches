@@ -121,10 +121,45 @@ def verify(store, guest, samples):
     # Remove only obsolete generations, then restore through remaining branch heads.
     check(json.loads(call("gc").stdout)["deleted"] > 0, "obsolete images were not reclaimed")
     step("dormant", 0, 41)
+    # Audit the exact generation produced by each test, then let two reviewers race.
+    call("fork", "main", "fast", "thorough")
+    previous_review = step("fast", 1, 42)["receipt"]
+    fast_review = step("fast", 1, 43)["receipt"]
+    thorough_review = step("thorough", 9, 50)["receipt"]
+    saved_parent = call("head", "main").stdout
+    call("adopt", "main", "fast", "--at", previous_review, status=1)
+    check(call("head", "main").stdout == saved_parent, "stale review changed the parent")
+    images_before = set(store.glob("*.qcow2"))
+
+    def choose(name, receipt):
+        command = [sys.executable, str(CLI), "--store", str(store), "adopt", "main", name,
+                   "--at", receipt]
+        return subprocess.run(command, capture_output=True, text=True, timeout=10)
+
+    start = time.perf_counter()
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        jobs = [pool.submit(choose, "fast", fast_review), pool.submit(choose, "thorough", thorough_review)]
+        outcomes = [job.result() for job in jobs]
+    race_cli_ms = round((time.perf_counter() - start) * 1000, 2)
+    check(sorted(r.returncode for r in outcomes) == [0, 1], "expected one adopted sibling")
+    winner = 43 if outcomes[0].returncode == 0 else 50
+    check(images_before == set(store.glob("*.qcow2")), "adoption created a VM image")
+    call("drop", "fast", "thorough")
+    call("gc")
+    step("main", 0, winner)
+
+    # Reusing a parent's name and even its original image must not revive old lineage.
+    call("fork", "main", "base")
+    call("fork", "base", "orphan")
+    orphan_review = step("orphan", 1, winner + 1)["receipt"]
+    call("drop", "base")
+    call("fork", "main", "base")
+    call("adopt", "base", "orphan", "--at", orphan_review, status=1)
     measured = [step(n, 1, 42) for n in names[3:3 + samples]]
     return {"bootstrap_cli_ms": bootstrap_ms, "dormant_branches_created": fork["forked"],
             "fork_batch_transaction_ms": fork["transaction_ms"], "fork_batch_cli_ms": fork_cli_ms,
             "new_images_at_fork": 0, "samples": samples,
+            "adoption_race_cli_ms": race_cli_ms, "adopted_process_counter": winner,
             "guest_response_ms": percentiles([r["guest_response_ms"] for r in measured]),
             "turn_including_checkpoint_ms": percentiles([r["turn_total_ms"] for r in measured])}
 

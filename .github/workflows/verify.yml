@@ -1,0 +1,34 @@
+name: Verify
+on: [push, pull_request, workflow_dispatch]
+permissions:
+  contents: read
+
+jobs:
+  proof:
+    name: Lean and SQLite conformance
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned Lean toolchain
+        run: |
+          version=$(sed 's|^leanprover/lean4:v||' lean-toolchain)
+          curl -fsSL --retry 3 "https://github.com/leanprover/lean4/releases/download/v$version/lean-$version-linux.tar.zst" -o "$RUNNER_TEMP/lean.tar.zst"
+          tar --zstd -xf "$RUNNER_TEMP/lean.tar.zst" -C "$RUNNER_TEMP"
+          echo "$RUNNER_TEMP/lean-$version-linux/bin" >> "$GITHUB_PATH"
+      - name: Check proofs and compare executable transitions
+        run: python3 formal/conformance.py
+
+  guest:
+    name: Linux VM lifecycle
+    runs-on: ubuntu-24.04
+    container: debian:trixie-slim
+    timeout-minutes: 15
+    steps:
+      - name: Install QEMU and guest build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends ca-certificates git curl python3 libarchive-tools qemu-system-arm qemu-utils
+      - uses: actions/checkout@v4
+      - run: python3 demo/build_guest.py .guest
+      - run: python3 demo/verify.py .guest --samples 3

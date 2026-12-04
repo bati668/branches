@@ -1,10 +1,12 @@
 """Run offline Linux tool calls on durable, lazily forked VM branches."""
 import argparse
 from contextlib import closing, contextmanager
+from dataclasses import dataclass
 import fcntl
 import json
 import os
 from pathlib import Path
+from typing import Optional
 import re
 import shutil
 import sqlite3
@@ -23,15 +25,70 @@ def checkpoint():
 
 def db(store):
     # mode=rw avoids creating an empty database on a typo.
-    return sqlite3.connect((store / "heads.db").as_uri() + "?mode=rw", uri=True,
+    conn = sqlite3.connect((store / "heads.db").as_uri() + "?mode=rw", uri=True,
                            isolation_level="IMMEDIATE", timeout=10)
+    try:
+        migrate(conn)
+    except BaseException:
+        conn.close()
+        raise
+    return conn
+
+
+def migrate(conn):
+    version = conn.execute("PRAGMA user_version").fetchone()[0]
+    if version == 1:
+        return
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        version = conn.execute("PRAGMA user_version").fetchone()[0]
+        if version == 0:
+            conn.execute("ALTER TABLE branches ADD COLUMN revision INTEGER NOT NULL DEFAULT 0")
+            conn.execute("ALTER TABLE branches ADD COLUMN fork_base TEXT")
+            # Earlier CLI versions only update the image. Count those writes as new generations.
+            conn.execute("""CREATE TRIGGER legacy_revision AFTER UPDATE OF image ON branches
+                WHEN OLD.image <> NEW.image AND OLD.revision = NEW.revision
+                BEGIN UPDATE branches SET revision = OLD.revision + 1 WHERE id = NEW.id; END""")
+            conn.execute("PRAGMA user_version=1")
+        elif version != 1:
+            raise ValueError(f"unsupported store version: {version}")
+
+
+@dataclass(frozen=True)
+class Head:
+    id: int
+    revision: int
+    image: str
+    fork_base: Optional[str]
+
+    @property
+    def receipt(self):
+        return f"{self.id}:{self.revision}:{self.image}"
 
 
 def head(conn, branch):
-    row = conn.execute("SELECT id, image FROM branches WHERE name=?", (branch,)).fetchone()
+    row = conn.execute("SELECT id, revision, image, fork_base FROM branches WHERE name=?",
+                       (branch,)).fetchone()
     if not row:
         raise ValueError(f"unknown branch: {branch}")
-    return row
+    return Head(*row)
+
+
+def adopt(conn, target_name, candidate_name, receipt):
+    with conn:
+        conn.execute("BEGIN IMMEDIATE")
+        target = head(conn, target_name)
+        candidate = head(conn, candidate_name)
+        if receipt != candidate.receipt:
+            raise ValueError("candidate changed since review")
+        if candidate.id == target.id or candidate.fork_base != target.receipt:
+            raise ValueError("candidate was not forked from the current target head")
+        if candidate.revision == 0:
+            raise ValueError("candidate has no committed turn")
+        conn.execute("UPDATE branches SET image=?, revision=revision+1 WHERE id=?",
+                     (candidate.image, target.id))
+        adopted = head(conn, target_name)
+    return adopted.receipt
 
 
 def valid_name(name):
@@ -71,6 +128,8 @@ def initialize(args):
             conn.execute("CREATE TABLE branches (id INTEGER PRIMARY KEY AUTOINCREMENT,"
                          " name TEXT NOT NULL UNIQUE, image TEXT NOT NULL)")
             conn.execute("INSERT INTO branches(name, image) VALUES ('main', ?)", (disk.name,))
+        with closing(sqlite3.connect(work / "heads.db")) as conn:
+            migrate(conn)
         for file in work.iterdir():
             sync(file)
         sync(work)
@@ -82,8 +141,9 @@ def fork(args):
     start = time.perf_counter()
     with closing(db(args.store)) as conn, conn:
         conn.execute("BEGIN IMMEDIATE")
-        _, source = head(conn, args.source)
-        conn.executemany("INSERT INTO branches(name, image) VALUES (?, ?)", [(n, source) for n in args.names])
+        source = head(conn, args.source)
+        conn.executemany("INSERT INTO branches(name, image, fork_base) VALUES (?, ?, ?)",
+                         [(n, source.image, source.receipt) for n in args.names])
     return {"forked": len(args.names), "transaction_ms": millis(start)}
 
 
@@ -132,11 +192,11 @@ def turn(args):
     store = args.store
     start = time.perf_counter()
     with lease(store) as slot, image_lock(store, fcntl.LOCK_SH) as lock, closing(db(store)) as conn:
-        branch_id, previous = head(conn, args.name)
+        previous = head(conn, args.name)
         image = store / checkpoint()
         published = False
         try:
-            copy_image(store / previous, image)
+            copy_image(store / previous.image, image)
             with machine(store, image, True, args.timeout, (slot, lock)) as guest:
                 status, output = guest.execute(args.command)
                 response_ms = millis(start)
@@ -148,16 +208,20 @@ def turn(args):
                 sync(image)
                 sync(store)
                 with conn:
-                    updated = conn.execute("UPDATE branches SET image=? WHERE id=? AND image=?",
-                                           (image.name, branch_id, previous))
+                    updated = conn.execute(
+                        "UPDATE branches SET image=?, revision=revision+1 "
+                        "WHERE id=? AND revision=? AND image=?",
+                        (image.name, previous.id, previous.revision, previous.image))
                     if updated.rowcount != 1:
                         raise RuntimeError("branch changed during this turn; retry from its new head")
+                    committed_head = head(conn, args.name)
                 published = True
             sys.stdout.buffer.write(output)
             sys.stdout.buffer.flush()
             if args.metrics:
                 report = {"guest_response_ms": response_ms, "turn_total_ms": millis(start),
-                          "committed": published}
+                          "committed": published,
+                          "receipt": committed_head.receipt if published else None}
                 print(json.dumps(report), file=sys.stderr)
             return status
         finally:
@@ -182,6 +246,12 @@ def main():
     run.add_argument("--metrics", action="store_true")
     run.add_argument("name", type=valid_name)
     run.add_argument("command")
+    inspect = commands.add_parser("head", help="print the current generation receipt")
+    inspect.add_argument("name", type=valid_name)
+    accept = commands.add_parser("adopt", help="adopt a reviewed child checkpoint")
+    accept.add_argument("target", type=valid_name)
+    accept.add_argument("candidate", type=valid_name)
+    accept.add_argument("--at", required=True, metavar="RECEIPT")
     drop = commands.add_parser("drop", help="discard branch names")
     drop.add_argument("names", type=valid_name, nargs="+")
     commands.add_parser("list")
@@ -199,6 +269,12 @@ def main():
             print(json.dumps(fork(args)))
         elif args.action == "turn":
             return turn(args)
+        elif args.action == "head":
+            with closing(db(args.store)) as conn:
+                print(head(conn, args.name).receipt)
+        elif args.action == "adopt":
+            with closing(db(args.store)) as conn:
+                print(adopt(conn, args.target, args.candidate, args.at))
         elif args.action == "drop":
             with closing(db(args.store)) as conn, conn:
                 conn.execute("BEGIN IMMEDIATE")
