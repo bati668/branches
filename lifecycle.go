@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"database/sql"
 	"errors"
 	"fmt"
@@ -106,11 +107,10 @@ func lockFile(path string, flags int) (*os.File, error) {
 	}
 	return f, nil
 }
-func lease(dir string) (*os.File, error) {
-	slots, err := filepath.Glob(filepath.Join(dir, "locks", "slot-*"))
-	if err != nil {
-		return nil, err
-	}
+
+var errCapacity = errors.New("all execution slots are busy; retry later")
+
+func tryLease(slots []string) (*os.File, error) {
 	for _, slot := range slots {
 		f, err := lockFile(slot, syscall.LOCK_EX|syscall.LOCK_NB)
 		if errors.Is(err, syscall.EWOULDBLOCK) {
@@ -118,7 +118,40 @@ func lease(dir string) (*os.File, error) {
 		}
 		return f, err
 	}
-	return nil, errors.New("all execution slots are busy; retry later")
+	return nil, errCapacity
+}
+
+// A waiter owns no slot or checkpoint. Only lock acquisition admits the VM.
+func lease(dir string, wait time.Duration, deadline time.Time) (*os.File, error) {
+	if !time.Now().Before(deadline) {
+		return nil, context.DeadlineExceeded
+	}
+	slots, err := filepath.Glob(filepath.Join(dir, "locks", "slot-*"))
+	if err != nil {
+		return nil, err
+	}
+	if len(slots) == 0 {
+		return nil, errors.New("store has no execution slots")
+	}
+	end := time.Now().Add(wait)
+	if deadline.Before(end) {
+		end = deadline
+	}
+	interval := min(50*time.Millisecond, max(time.Nanosecond, wait/4))
+	for {
+		slot, err := tryLease(slots)
+		if !errors.Is(err, errCapacity) {
+			return slot, err
+		}
+		remaining := time.Until(end)
+		if remaining <= 0 {
+			return nil, errCapacity
+		}
+		time.Sleep(min(remaining, interval))
+		if !time.Now().Before(end) {
+			return nil, errCapacity
+		}
+	}
 }
 func collect(dir string, db *sql.DB) (int, error) {
 	l, err := lockFile(filepath.Join(dir, "locks", "gc"), syscall.LOCK_EX)
@@ -171,8 +204,16 @@ type turnResult struct {
 
 // editWorkspace publishes exactly one checkpoint if work requests a commit.
 // Commands within an edit share a private VM. The original head stays visible until CAS.
-func editWorkspace(dir string, db *sql.DB, name string, deadline time.Time, work func(*vm) (bool, error)) (*string, error) {
-	slot, err := lease(dir)
+func editWorkspace(dir string, db *sql.DB, name string, deadline time.Time, wait time.Duration, work func(*vm) (bool, error)) (*string, error) {
+	var submitted string
+	if wait > 0 {
+		h, err := lookup(db, name)
+		if err != nil {
+			return nil, err
+		}
+		submitted = h.receipt()
+	}
+	slot, err := lease(dir, wait, deadline)
 	if err != nil {
 		return nil, err
 	}
@@ -185,6 +226,12 @@ func editWorkspace(dir string, db *sql.DB, name string, deadline time.Time, work
 	prev, err := lookup(db, name)
 	if err != nil {
 		return nil, err
+	}
+	if submitted != "" && prev.receipt() != submitted {
+		return nil, errHeadMoved
+	}
+	if !time.Now().Before(deadline) {
+		return nil, context.DeadlineExceeded
 	}
 	id, err := randomID()
 	if err != nil {
@@ -243,10 +290,10 @@ func editWorkspace(dir string, db *sql.DB, name string, deadline time.Time, work
 	return nil, nil
 }
 
-func turn(dir string, db *sql.DB, name, command string, input []byte, timeout time.Duration) (turnResult, error) {
+func turn(dir string, db *sql.DB, name, command string, input []byte, timeout, wait time.Duration) (turnResult, error) {
 	var result turnResult
 	start := time.Now()
-	receipt, err := editWorkspace(dir, db, name, start.Add(timeout), func(v *vm) (bool, error) {
+	receipt, err := editWorkspace(dir, db, name, start.Add(timeout), wait, func(v *vm) (bool, error) {
 		var err error
 		result.status, result.response, err = v.executeWithInput(command, input)
 		result.GuestMS = millis(start)

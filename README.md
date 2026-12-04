@@ -72,18 +72,29 @@ The demo guest includes BusyBox. Projects requiring additional compilers or inte
 | `head a` / `list` | Inspect a generation receipt or list branch names and checkpoint files. |
 | `drop a b` / `gc` | Discard names, then reclaim checkpoints no longer referenced by any branch. |
 
-`--store PATH` precedes the subcommand and defaults to `.branches`. Initialize with `--max-active N` to bound simultaneous turns. An occupied execution pool returns a retryable capacity error. Existing stores migrate on first open. Their existing branches retain their data. To adopt a child of an existing branch, fork a fresh candidate so the store can record its origin.
+`--store PATH` precedes the subcommand and defaults to `.branches`. Initialize with `--max-active N` to bound simultaneous VMs. When all workers are busy, the default is to return a capacity error immediately. Add `--wait` to a turn or session to keep the request in its CLI process until a worker becomes available.
+
+```sh
+./branches turn --wait 2s candidate 'cat answer'
+./branches session --wait 500ms candidate
+```
+
+A pending request holds no VM or checkpoint copy. It records the branch generation when it requests a worker (on the first `exec` for a session). If a writer advances that generation or the branch name is recycled before execution, the request fails. The wait ends at the earlier of its budget and the VM deadline. Competing callers poll the host's locks independently, so arrival order can differ from execution order.
+
+Existing stores migrate on first open. Their existing branches retain their data. To adopt a child of an existing branch, fork a fresh candidate so the store can record its origin.
 
 ## Verify a change
 
 ```sh
-BRANCHES_LEAN=1 go test -count=1 -v -run 'Test(Lean|Session)Conformance' .  # lean on PATH, version pinned in lean-toolchain
-BRANCHES_GUEST=.guest go test -count=1 -v -run 'Test(VMLifecycle|InteractiveSession|SessionAdmission)' .
+BRANCHES_LEAN=1 go test -count=1 -v -run Conformance .  # lean on PATH, version pinned in lean-toolchain
+BRANCHES_GUEST=.guest go test -count=1 -v -run 'Test(VMLifecycle|InteractiveSession|SessionAdmission|WaitForWorker)' .
 ```
 
 CI checks the Lean theorems, compares model decisions with the production SQLite update, and runs the Linux guest test. The guest test forks a running FIFO reader that holds a counter in its process memory, races two adoption requests, drops the candidates, collects unused images and reads the winning counter from the parent.
 
 ## Measured latency
+
+With four branches sharing two workers, the time between tool calls changed which policy finished the batch first. At 250 ms between calls, keeping the VM in a session took 2.60 s at p50 and checkpointing each call took 3.91 s. At 750 ms, releasing the worker after each call finished in 4.89 s and keeping it took 5.63 s. [Contention experiment](RESEARCH.md#2026-12-04--four-branches-sharing-two-workers)
 
 Four short tool calls on one branch took **383.59 ms at p50** with one session commit and **1,199.53 ms** with a durable checkpoint after every call. Subsequent results in the open session arrived in 24.89 ms at p50 and 27.31 ms at p95. The first result, including CLI launch and VM restore, took 228.10 ms at p50. Both paths restored the same final process counter. [Method and tradeoff](RESEARCH.md) · [Reproduce](session_test.go)
 

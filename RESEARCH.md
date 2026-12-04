@@ -1,5 +1,47 @@
 # Research log
 
+## 2026-12-04 · Four branches sharing two workers
+
+**Question.** How long can a tool runner keep a VM between calls before that choice slows the other branches? Knative Serving documents a hard concurrency limit with buffering for excess requests. Branches exposes a single-host worker limit and lets the caller choose the checkpoint boundary. The experiment compares two execution policies within Branches. [Knative concurrency](https://knative.dev/docs/serving/autoscaling/concurrency/)
+
+**Method.** Four CLI clients start together on separate branches forked from the same saved Linux process with a counter of 41. Each sends four increments and waits a specified interval after each of the first three replies. The turn arm checkpoints before each reply and releases its worker during the gap. The session arm keeps its worker until one final commit. A capacity refusal before execution causes the client to wait 50 ms and retry the same request. Other failures fail the trial. Each delay has five paired batches with alternating execution order. Outside the timed interval, the harness restores all four branches, checks their counters are 45, and reclaims the images. [Go workload](contention_test.go)
+
+Measurements include startup, delays, rejected attempts, commits and CLI shutdown. Batch p50 is the median time until all four branches finish. Task p95 is the nearest-rank percentile over 20 branches per row. Throughput divides all 20 completions by the sum of the five batch durations. The memory column is the largest observed sum of resident set sizes of this workload's QEMU processes, sampled every 100 ms. RSS can count shared pages in more than one process and sampling can miss short peaks. The baseline used the CLI at commit 03cd1e1 on an Apple M1 Max running macOS 26.6.2, APFS and QEMU 9.1.2 TCG. Each guest is configured with one vCPU and 192 MiB RAM.
+
+| Gap | Checkpoint policy | Batch p50, seconds | Task p95, seconds | Tasks/second | Capacity rejections per batch, p50 | Sampled peak QEMU RSS, MiB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 0 ms | Every call | 4.072 | 4.173 | 0.942 | 90 | 872.1 |
+| 0 ms | End of session | 1.151 | 1.201 | 3.466 | 19 | 872.4 |
+| 250 ms | Every call | 3.912 | 4.185 | 1.014 | 65 | 871.9 |
+| 250 ms | End of session | 2.595 | 2.689 | 1.535 | 44 | 873.1 |
+| 750 ms | Every call | 4.892 | 4.934 | 0.817 | 21 | 872.0 |
+| 750 ms | End of session | 5.627 | 5.635 | 0.713 | 96 | 873.8 |
+| 1,500 ms | Every call | 7.299 | 7.338 | 0.550 | 18 | 872.1 |
+| 1,500 ms | End of session | 10.105 | 10.187 | 0.395 | 173 | 873.8 |
+
+The ordering reversed between the 250 ms and 750 ms samples. At 250 ms, reusing the VM saved enough restore and checkpoint time to offset holding two workers idle. At 750 ms, releasing those workers let the other branches make progress during each gap. This workload has fixed delays, four simultaneous arrivals and a local filesystem. It does not establish a universal timeout, production tail latency or Kubernetes performance.
+
+**Admission change.** `turn --wait DURATION` and `session --wait DURATION` can retry the file locks inside the existing CLI process. Each waiter remembers the requested branch generation before competing for a worker. It checks that generation under the GC lock before copying a checkpoint. The existing SQLite compare-and-swap covers subsequent writes during execution. Requests own no VM while waiting for a worker, and the execution deadline also caps admission. There is no central queue or FIFO guarantee.
+
+We repeated the two endpoint delays with `--wait 20s` in a separate run of three pairs each. The median number of capacity errors reaching the caller was zero in all four rows. In-process lock probes still occur. Batch times did not improve consistently, so the observed benefit is fewer CLI relaunches under contention.
+
+| Gap | Checkpoint policy with bounded wait | Batch p50, seconds | Task p95, seconds | Tasks/second | Capacity rejections per batch, p50 | Sampled peak QEMU RSS, MiB |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 0 ms | Every call | 5.452 | 6.763 | 0.703 | 0 | 872.4 |
+| 0 ms | End of session | 1.558 | 1.591 | 2.733 | 0 | 872.5 |
+| 1,500 ms | Every call | 7.161 | 7.436 | 0.557 | 0 | 872.0 |
+| 1,500 ms | End of session | 10.434 | 10.684 | 0.382 | 0 | 874.2 |
+
+**Verification.** Lean proves that a probe of a stable slot list reports exhaustion exactly when all slots are occupied, that a grant points to a free slot, and that all earlier slots in scan order are held. The conformance test compares the first lock that Go actually acquires against the Lean model for all 126 occupancy patterns of one through six slots. Kernel lock atomicity, scheduling and fairness are outside those theorems. Runtime tests cover expiry, release during a wait, and dropping and recreating the branch before copying its checkpoint. [Lean specification](formal/Admission.lean) · [Go conformance and runtime tests](admission_test.go)
+
+```sh
+BRANCHES_GUEST=.guest BRANCHES_LOAD_PAIRS=5 go test -count=1 -v -run '^TestWorkerContention$' .
+BRANCHES_GUEST=.guest BRANCHES_LOAD_PAIRS=3 BRANCHES_LOAD_GAPS=0s,1500ms BRANCHES_LOAD_WAIT=20s go test -count=1 -v -run '^TestWorkerContention$' .
+BRANCHES_LEAN=1 go test -count=1 -run Conformance .
+```
+
+The contention experiment requires `ps` with process RSS (procps on Debian). CI runs one bounded-wait batch per policy and checks the durable state of every branch. Both measurement tables use the local M1 Max host.
+
 ## 2026-12-04 · Four adaptive tool calls in one VM
 
 A coding agent inspects a file, edits it, reads a test result and decides whether to keep the change. Forking a checkpoint is already cheap in Branches, but each `turn` restores and saves a VM. We tested whether a caller could keep the candidate private while reading intermediate results, then pay for one checkpoint at the end. Modal provides multiple `exec` calls on a sandbox, and Cloudflare documents running commands in sandbox containers. The design we evaluated combines interactive execution with an explicit checkpoint commit and adoption of that exact generation. [Modal commands](https://modal.com/docs/guide/sandbox-spawn) · [Cloudflare Sandboxes](https://developers.cloudflare.com/sandbox/)

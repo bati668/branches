@@ -163,7 +163,7 @@ func emitEvent(ctx context.Context, out io.Writer, event any) error {
 	}
 }
 
-func session(dir string, db *sql.DB, name string, timeout time.Duration, input io.Reader, out io.Writer) (int, error) {
+func session(dir string, db *sql.DB, name string, timeout, wait time.Duration, input io.Reader, out io.Writer) (int, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), timeout)
 	defer cancel()
 	requests := readSession(ctx, input)
@@ -180,7 +180,7 @@ func session(dir string, db *sql.DB, name string, timeout time.Duration, input i
 	// Hold a worker only after the first exec request.
 	deadline, _ := ctx.Deadline()
 	status := 0
-	receipt, err := editWorkspace(dir, db, name, deadline, func(v *vm) (bool, error) {
+	receipt, err := editWorkspace(dir, db, name, deadline, wait, func(v *vm) (bool, error) {
 		state := emptySession
 		for {
 			event := req.Op

@@ -19,8 +19,9 @@ const usage = `branches [--store PATH] [--timeout SECONDS] COMMAND
   guest [--cache DIR] OUTPUT           build an offline ARM64 Linux guest
   init --kernel IMAGE --initrd INITRD [--max-active N]
   fork PARENT NAME [NAME ...]          create dormant branches
-  turn [--stdin] [--metrics] NAME SHELL_COMMAND  run and commit a guest command
-  session NAME                         run interactive JSON commands in one VM
+  turn [--wait DURATION] [--stdin] [--metrics] NAME SHELL_COMMAND
+                                       run and commit a guest command
+  session [--wait DURATION] NAME       run interactive JSON commands in one VM
   adopt PARENT CHILD --at RECEIPT      adopt a reviewed checkpoint
   head NAME | list | drop NAME ... | gc`
 
@@ -89,6 +90,10 @@ func runCLI(args []string) (int, error) {
 		return 1, err
 	}
 	flags := flag.NewFlagSet(cmd, flag.ContinueOnError)
+	var wait time.Duration
+	if cmd == "turn" || cmd == "session" {
+		flags.DurationVar(&wait, "wait", 0, "maximum time to wait for an execution slot")
+	}
 	if cmd == "guest" {
 		cache := flags.String("cache", "", "verified asset directory")
 		if err := flags.Parse(args); err != nil {
@@ -119,19 +124,29 @@ func runCLI(args []string) (int, error) {
 	var output any
 	switch cmd {
 	case "session":
-		if len(args) != 1 {
-			return 1, errors.New("session requires one branch name")
-		}
-		if err := namesValid(args); err != nil {
+		names, err := operands(flags, args)
+		if err != nil {
 			return 1, err
 		}
-		return session(store, db, args[0], timeout, os.Stdin, os.Stdout)
+		if wait < 0 {
+			return 1, errors.New("--wait must be nonnegative")
+		}
+		if len(names) != 1 {
+			return 1, errors.New("session requires one branch name")
+		}
+		if err := namesValid(names); err != nil {
+			return 1, err
+		}
+		return session(store, db, names[0], timeout, wait, os.Stdin, os.Stdout)
 	case "turn":
 		withInput := flags.Bool("stdin", false, "pass up to 8 MiB of standard input to the guest command")
 		metrics := flags.Bool("metrics", false, "emit timing and receipt on stderr")
 		names, err := operands(flags, args)
 		if err != nil {
 			return 1, err
+		}
+		if wait < 0 {
+			return 1, errors.New("--wait must be nonnegative")
 		}
 		if len(names) != 2 {
 			return 1, errors.New("turn [--metrics] NAME COMMAND")
@@ -151,7 +166,7 @@ func runCLI(args []string) (int, error) {
 			}
 		}
 		start := time.Now()
-		result, err := turn(store, db, names[0], names[1], input, timeout)
+		result, err := turn(store, db, names[0], names[1], input, timeout, wait)
 		if err != nil {
 			return 1, err
 		}
