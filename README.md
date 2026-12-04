@@ -115,15 +115,33 @@ In Go, use `c.Evaluate(ctx, name, func(s *client.Session) error { ... })` to ret
 
 ## Try a fix from your own checkout
 
-Pass a Git archive through standard input to seed the guest. The archive contains the tracked tree at the specified commit. The host repository and its credentials stay outside the VM unless included in the archive itself.
+Use `init --workspace-tar` to put a committed checkout in the first checkpoint. A fresh worker can then fork the prepared tree, tools and test fixtures. The init command verifies the expanded files inside the guest before it publishes the store.
 
 ```sh
-git -C /path/to/project archive --format=tar.gz HEAD |
-  ./branches turn --stdin main 'mkdir source && tar -xzf - -C source'
-./branches fork main fix-a fix-b
+project=/path/to/project
+scratch=$(mktemp -d)
+git -C "$project" archive --format=tar.gz HEAD > "$scratch/workspace.tar.gz"
+./branches --store "$scratch/store" init --kernel .guest/Image --initrd .guest/initrd.gz \
+  --workspace-tar "$scratch/workspace.tar.gz"
+./branches --store "$scratch/store" fork main fix-a fix-b
 ```
 
-The demo guest includes BusyBox. Projects requiring additional compilers or interpreters need a guest with those tools installed. Input is limited to 8 MiB per turn and is verified by SHA-256 before the command runs. With the existing serial transport, transfer time counts toward the VM deadline.
+For a Go package with tests at the root of a clean checkout, add a statically linked Linux test binary to the archive. Run this example from the Branches checkout with the default ARM64 guest. Choose `GOARCH=amd64` for an amd64 guest.
+
+```sh
+(cd "$project" && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go test -c -o "$scratch/project.test" .)
+git -C "$project" archive --format=tar --add-file="$scratch/project.test" HEAD > "$scratch/tests.tar"
+./branches --store "$scratch/tests" init --kernel .guest/Image --initrd .guest/initrd.gz \
+  --workspace-tar "$scratch/tests.tar"
+./branches --store "$scratch/tests" session main <<'JSON'
+{"op":"trial","command":"./project.test"}
+{"op":"abort"}
+JSON
+```
+
+The binary tests the code compiled on the host. Edits to guest source require another build. Local credentials and untracked files enter the archive only if explicitly added or already tracked. Git applies its archive attributes. [Git archive](https://git-scm.com/docs/git-archive)
+
+`--workspace-tar FILE` and `--workspace-tar -` accept tar or gzip-compressed tar. Regular files retain their executable flag, directories are created as needed and symbolic links retain their target text. Hard links and special files are unsupported. The base guest must provide an empty `/work`, a POSIX shell and the BusyBox utilities used for verification. The expanded workspace, guest OS and programs share 192 MiB of RAM. For an already initialized branch, `turn --stdin` accepts up to 8 MiB per call. [Measured import and real Go tests](RESEARCH.md#2026-12-04--booting-with-a-verified-project-workspace)
 
 ## Execution model
 

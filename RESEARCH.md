@@ -1,5 +1,29 @@
 # Research log
 
+## 2026-12-04 · Booting with a verified project workspace
+
+**Question.** Can the first durable checkpoint include a real checkout, binary test runner and fixtures without sending the checkout through the guest's serial tool protocol? Does the agent still get isolated trials and conditional adoption of that state?
+
+**Design.** Linux accepts concatenated compressed newc archives in its initial RAM disk. Branches streams a tar or tar.gz into a second newc member of the store's private boot image. Files enter a fresh staging directory inside the guest. Before publishing the first snapshot, the CLI checks that `/work` is empty, installs the tree, verifies regular-file SHA-256 digests and link targets, then removes its temporary verification files. A truncated input, a conflicting path, or a failed guest check ends initialization and leaves the target store available for retry. Current stores keep the prepared initramfs for subsequent worker launches. Their branch rows share the resulting checkpoint. [Linux initramfs format](https://docs.kernel.org/driver-api/early-userspace/buffer-format.html) · [Implementation](workspace.go)
+
+**Upstream workload.** The harness copies the Go distribution's `image/png` package and fixtures into a test-owned Git repository and adds 9 MiB of deterministic, high-entropy data. It builds the upstream Linux test binary on the host and includes it with `git archive --add-file`. An untracked host file is excluded. The workspace also contains a symlink and an executable with unusual filename characters. A trial removes the grayscale fixture and the upstream interlacing test fails. The next trial restores the fixture and passes the reader, writer and interlacing tests. After adoption, the parent reruns the suite successfully and the control branch retains its original files. The compiled test program exercises the code built on the host. The fixture modifications are performed in the guest. [Go reader tests](https://go.dev/src/image/png/reader_test.go) · [Go writer tests](https://go.dev/src/image/png/writer_test.go) · [Guest integration and benchmark](workspace_test.go)
+
+On an Apple M1 Max with QEMU 9.1.2 TCG, Go 1.26.8 and a 192 MiB ARM64 guest, the 12,944,912-byte compressed archive produced a verified first checkpoint in 1,774 ms in one run. The interval starts at CLI launch with the archive already built and ends at successful init exit. This workload exceeds the 8 MiB input limit on an individual serial turn.
+
+**Paired comparison.** Both arms start from a fresh store and use the same 32,913-byte compressed archive carrying a 32 KiB file. The serial arm initializes an empty guest and then publishes a successful `turn --stdin` that extracts the archive. The boot arm initializes the project directly. The timer includes CLI launch and durable publication. A later restore checks the same SHA-256 in both stores outside the timer. Five pairs alternate execution order. On the Apple host, serial import measured 3,273 ms at p50 and 3,727 ms at p95. Boot import measured 1,094 ms at p50 and 1,249 ms at p95. At five pairs the reported p95 is the slowest observation. These are first-store timings for a RAM-backed workspace. Toolchain compilation, host archive generation and distributed placement are outside the timed interval.
+
+On an Ubuntu 24.04 AMD EPYC 9V74 runner using QEMU 8.2.2 KVM, the same five pairs measured 5,239 ms at p50 and 5,254 ms at p95 for serial import. Boot import measured 2,137 ms at p50 and 2,261 ms at p95. The Go 1.26.11 amd64 PNG workload had a 13,238,421-byte compressed archive and reached its verified first checkpoint in 2,742 ms in one run. Fixture removal, restored test success, adoption and the independent control branch all passed. [Recorded KVM job](https://github.com/bati668/branches/actions/runs/47279985545/job/144862934925)
+
+**Assurance.** In the Lean admission model, an accepted member can only have missing or directory ancestors. An existing leaf can be reused only as a directory. The Go cpio emitter agrees on 192 combinations of two ancestor kinds, existing leaf kind and incoming member kind. Separate tests reject truncated tar input and gzip checksum failures, check that a conflicting base guest publishes no store, and verify a successful retry after an interrupted input. The model covers directory admission. Parsing, Linux unpacking and guest contents are exercised by the tests. Using the same pinned assets and Go toolchain, the optional import change produced byte-identical default kernel and initramfs files to commit d7f97f3. [Lean proof](formal/Workspace.lean) · [Tests](workspace_test.go)
+
+Two disposable mutations tested the checks themselves. Making Go reject a repeated directory disagreed with the Lean model. Recording an incorrect regular-file digest made guest verification fail and left the requested store path absent.
+
+```sh
+BRANCHES_GUEST=.guest BRANCHES_SEED_PAIRS=5 \
+  go test -count=1 -v -run 'Test(SeededGoWorkspace|WorkspaceBootConflict|WorkspaceSeedTiming)$' .
+BRANCHES_LEAN=1 go test -count=1 -v -run TestWorkspaceConformance .
+```
+
 ## 2026-12-04 · Independent trials in one worker
 
 **Question.** An evaluator has a running fixture and several possible inputs. Can it run them serially from the same saved process and filesystem state, receive each status and output, and still publish a prepared edit without the tests' side effects?

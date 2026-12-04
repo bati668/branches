@@ -10,6 +10,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 )
@@ -81,7 +82,7 @@ func initStore(dir, kernel, initrd, backend string, slots int, timeout time.Dura
 				return fmt.Errorf("verify boot workspace: %w", err)
 			}
 			if status != 0 {
-				return fmt.Errorf("guest workspace verification exited %d: %s", status, data)
+				return fmt.Errorf("guest workspace verification exited %d: %s", status, strings.TrimSpace(string(data)))
 			}
 		}
 		return v.saveStopped()

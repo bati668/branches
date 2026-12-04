@@ -218,8 +218,18 @@ func TestWorkspaceInput(t *testing.T) {
 	}
 	corrupt := bytes.Clone(compressed.Bytes())
 	corrupt[len(corrupt)-8] ^= 1
+	var longName bytes.Buffer
+	extended := tar.NewWriter(&longName)
+	if err := extended.WriteHeader(&tar.Header{Name: strings.Repeat("n", 180), Mode: 0644, Format: tar.FormatPAX}); err != nil {
+		t.Fatal(err)
+	}
+	if err := extended.Close(); err != nil {
+		t.Fatal(err)
+	}
+	// One extended header and its payload, with the actual file header absent.
+	danglingMetadata := longName.Bytes()[:1024]
 	for _, data := range [][]byte{nil, archive.Bytes()[:512], archive.Bytes()[:archive.Len()-512], corrupt,
-		append(bytes.Clone(archive.Bytes()), 'x')} {
+		danglingMetadata, append(bytes.Clone(archive.Bytes()), 'x')} {
 		file := filepath.Join(t.TempDir(), "initrd")
 		if err := os.WriteFile(file, nil, 0600); err != nil {
 			t.Fatal(err)

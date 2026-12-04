@@ -105,13 +105,33 @@ AMDのx86 Linuxランナーで、同じゲストのプロセスを復元して�
 
 ## 自分のリポジトリで試す
 
+`init --workspace-tar` にGitアーカイブを渡すと、最初のチェックポイントにソースとテストデータを含められます。初期化時にゲスト内で各ファイルのSHA-256を照合します。以後は、その状態から修正候補を分岐できます。
+
 ```sh
-git -C /path/to/project archive --format=tar.gz HEAD |
-  ./branches turn --stdin main 'mkdir source && tar -xzf - -C source'
-./branches fork main fix-a fix-b
+project=/path/to/project
+scratch=$(mktemp -d)
+git -C "$project" archive --format=tar.gz HEAD > "$scratch/workspace.tar.gz"
+./branches --store "$scratch/store" init --kernel .guest/Image --initrd .guest/initrd.gz \
+  --workspace-tar "$scratch/workspace.tar.gz"
+./branches --store "$scratch/store" fork main fix-a fix-b
 ```
 
-指定コミットに含まれるファイルをゲストへ渡します。ゲスト内でSHA-256が一致したあと、コマンドが標準入力から内容を読み取ります。1ターンの入力上限は8 MiBです。転送時間はVMのタイムアウトに含まれます。デモゲストではBusyBoxが使えます。別の言語処理系を必要とする場合は、その処理系を含むゲストを用意してください。
+Goのテストがリポジトリのルートにある場合は、Linux用にビルドしたテストバイナリを `git archive --add-file` で追加できます。以下はBranchesのディレクトリから、変更のないGoプロジェクトと既定のARM64ゲストを使う例です。amd64ゲストを使う場合は `GOARCH=amd64` を指定します。
+
+```sh
+(cd "$project" && CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go test -c -o "$scratch/project.test" .)
+git -C "$project" archive --format=tar --add-file="$scratch/project.test" HEAD > "$scratch/tests.tar"
+./branches --store "$scratch/tests" init --kernel .guest/Image --initrd .guest/initrd.gz \
+  --workspace-tar "$scratch/tests.tar"
+./branches --store "$scratch/tests" session main <<'JSON'
+{"op":"trial","command":"./project.test"}
+{"op":"abort"}
+JSON
+```
+
+このバイナリが検証するのはホストでコンパイルしたコードです。ゲスト内でGoソースを修正した場合は再ビルドが必要です。`git archive` は指定コミットとアーカイブ属性を使い、未追跡のファイルは明示的に追加したものだけを含めます。[Gitの仕様](https://git-scm.com/docs/git-archive)
+
+`--workspace-tar FILE` または `--workspace-tar -` でtar・tar.gzを読み取れます。通常ファイルの実行属性とシンボリックリンクの参照先を保持します。ハードリンクと特殊ファイルは対象外です。ベースゲストには、空の `/work` と検証に使うシェル・BusyBoxコマンドが必要です。展開したファイル、Linux、実行するプログラムは192 MiBのゲストメモリを共有します。初期化済みの枝へ後から入力を渡す場合は、1回8 MiBまでの `turn --stdin` を使えます。[実測値とGoテストの検証](RESEARCH.md#2026-12-04--booting-with-a-verified-project-workspace)
 
 ## 休止・分岐の仕組み
 

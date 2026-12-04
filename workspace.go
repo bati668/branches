@@ -114,6 +114,8 @@ func (l *workspaceLayer) member(h *tar.Header, contents io.Reader) error {
 		if h.Mode&0111 != 0 {
 			mode = 0100755
 			fmt.Fprintf(&l.checks, "test -x %s\n", word)
+		} else {
+			fmt.Fprintf(&l.checks, "test ! -x %s\n", word)
 		}
 		hash := sha256.New()
 		if err := l.cpio.entry(l.root+"/"+name, mode, h.Size, io.TeeReader(contents, hash)); err != nil {
@@ -136,15 +138,13 @@ func (l *workspaceLayer) member(h *tar.Header, contents io.Reader) error {
 	}
 }
 
-type countedInput struct {
-	io.Reader
-	n int64
-}
+// archive/tar signals a valid two-block terminator with its own io.EOF.
+// Substitute an error at physical end-of-input so a truncated archive cannot
+// be accepted, including one ending in extended metadata for a missing member.
+type missingTarTrailer struct{}
 
-func (r *countedInput) Read(p []byte) (int, error) {
-	n, err := r.Reader.Read(p)
-	r.n += int64(n)
-	return n, err
+func (missingTarTrailer) Read([]byte) (int, error) {
+	return 0, errors.New("incomplete workspace tar trailer")
 }
 
 // Write a second compressed newc archive to the private boot image. Linux
@@ -193,17 +193,10 @@ done
 done
 cd /work
 `)
-	counted := countedInput{Reader: stream}
-	tr := tar.NewReader(&counted)
+	tr := tar.NewReader(io.MultiReader(stream, missingTarTrailer{}))
 	for {
-		before := counted.n
 		h, err := tr.Next()
 		if err == io.EOF {
-			// archive/tar also accepts a bare EOF. Require a complete trailer
-			// so a failed producer cannot publish a prefix of a checkout.
-			if counted.n-before < 1024 {
-				return "", errors.New("incomplete workspace tar trailer")
-			}
 			break
 		}
 		if err != nil {
@@ -212,6 +205,9 @@ cd /work
 		if h.Typeflag != tar.TypeXGlobalHeader {
 			if err := layer.member(h, tr); err != nil {
 				return "", err
+			}
+			if int64(layer.checks.Len()+layer.hashes.Len()) > budget.left {
+				return "", fmt.Errorf("workspace and verification data exceed %d MiB of guest RAM", guestMemoryMiB)
 			}
 		}
 	}
