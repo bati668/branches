@@ -172,6 +172,18 @@ func TestVMDiagnostics(t *testing.T) {
 	if h.call(t, 0, "head", "main").stdout != before {
 		t.Fatal("failed launch changed the branch")
 	}
+	// A host wrapper can override the CLI's RAM argument. Reject the observed
+	// machine before issuing loadvm, leaving the reviewed generation intact.
+	if err := os.WriteFile(wrapper, []byte("#!/bin/sh\nexec \"$BRANCHES_TEST_QEMU\" \"$@\" -m 256M\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	r := h.call(t, 1, "turn", "main", stepCommand(1))
+	if !strings.Contains(r.stderr, "incompatible VM") || !strings.Contains(r.stderr, "RAM 268435456 bytes") {
+		t.Fatal("missing observed memory size", r)
+	}
+	if h.call(t, 0, "head", "main").stdout != before {
+		t.Fatal("incompatible memory changed the branch")
+	}
 }
 
 func TestCheckpointMemoryFormat(t *testing.T) {

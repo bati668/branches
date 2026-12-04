@@ -51,12 +51,17 @@ func TestGoCompilerCheckpoint(t *testing.T) {
 	fullPass := func(out string) bool {
 		return strings.Contains(out, "--- PASS: TestInlining") && strings.Contains(out, "\nPASS\n")
 	}
-	coldStart := time.Now()
-	cold := h.call(t, 0, "--timeout", "540", "turn", "main", "go version && "+suite)
-	if !strings.Contains(cold.stdout, goGuestVersion+" linux/") || !fullPass(cold.stdout) {
-		t.Fatalf("cold build: %s", cold.stdout)
+	// Use the same uncached test invocation and durable turn both times. Only
+	// the second turn starts with the compiler's disk cache in its checkpoint.
+	for _, cache := range []string{"cold", "warm"} {
+		start := time.Now()
+		result := h.invoke("--timeout", "540", "turn", "main", "go version && "+suite)
+		if result.code != 0 || !strings.Contains(result.stdout, goGuestVersion+" linux/") || !fullPass(result.stdout) {
+			t.Fatalf("%s build exited %d: %s\n%s", cache, result.code, result.stderr, result.stdout)
+		}
+		t.Logf("backend=%s guest_go=%s cache=%s build_test_and_checkpoint_ms=%.2f", backend, goGuestVersion, cache, millis(start))
+		h.call(t, 0, "gc")
 	}
-	t.Logf("backend=%s guest_go=%s cold_build_test_and_checkpoint_ms=%.2f", backend, goGuestVersion, millis(coldStart))
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
 	defer cancel()
 	c := client.Client{Binary: h.bin, Store: h.dir}
