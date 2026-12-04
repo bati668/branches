@@ -17,7 +17,7 @@ import (
 const usage = `branches [--store PATH] [--timeout SECONDS] COMMAND
 
   guest [--arch arm64|amd64] [--cache DIR] OUTPUT  build an offline Linux guest
-  init --kernel IMAGE --initrd INITRD [--backend arm64-tcg|amd64-tcg|amd64-kvm] [--max-active N]
+  init --kernel IMAGE --initrd INITRD [--workspace-tar FILE|-] [--backend arm64-tcg|amd64-tcg|amd64-kvm] [--max-active N]
   fork PARENT NAME [NAME ...]          create dormant branches
   turn [--wait DURATION] [--stdin] [--metrics] NAME SHELL_COMMAND
                                        run and commit a guest command
@@ -110,13 +110,25 @@ func runCLI(args []string) (int, error) {
 		initrd := flags.String("initrd", "", "initial RAM disk")
 		slots := flags.Int("max-active", 4, "execution slots")
 		backend := flags.String("backend", defaultBackend, "checkpoint runtime")
+		workspace := flags.String("workspace-tar", "", "seed /work at boot from tar or tar.gz (use - for stdin)")
 		if err := flags.Parse(args); err != nil {
 			return 1, err
 		}
 		if flags.NArg() != 0 {
 			return 1, errors.New("unexpected init arguments")
 		}
-		return 0, initStore(store, *kernel, *initrd, *backend, *slots, timeout)
+		var input io.Reader
+		if *workspace == "-" {
+			input = os.Stdin
+		} else if *workspace != "" {
+			file, err := os.Open(*workspace)
+			if err != nil {
+				return 1, err
+			}
+			defer file.Close()
+			input = file
+		}
+		return 0, initStore(store, *kernel, *initrd, *backend, *slots, timeout, input)
 	}
 	db, err := openStore(store, "")
 	if err != nil {

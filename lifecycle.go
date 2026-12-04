@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -23,7 +24,7 @@ func syncPath(path string) error {
 	defer f.Close()
 	return f.Sync()
 }
-func initStore(dir, kernel, initrd, backend string, slots int, timeout time.Duration) error {
+func initStore(dir, kernel, initrd, backend string, slots int, timeout time.Duration, workspace io.Reader) error {
 	if _, ok := machineFor(backend); !ok {
 		return fmt.Errorf("unknown backend %q", backend)
 	}
@@ -62,11 +63,27 @@ func initStore(dir, kernel, initrd, backend string, slots int, timeout time.Dura
 		return err
 	}
 	image := id + ".qcow2"
+	var verify string
+	if workspace != nil {
+		verify, err = seedWorkspace(filepath.Join(staging, "initrd.gz"), workspace, id)
+		if err != nil {
+			return fmt.Errorf("prepare workspace: %w", err)
+		}
+	}
 	if err := runTool("qemu-img", "create", "-q", "-f", "qcow2", filepath.Join(staging, image), "32M"); err != nil {
 		return err
 	}
 	if err := withVM(staging, image, profile, false, time.Now().Add(timeout), nil, func(v *vm) error {
 		profile.version = v.observed.version
+		if verify != "" {
+			status, data, err := v.execute(verify)
+			if err != nil {
+				return fmt.Errorf("verify boot workspace: %w", err)
+			}
+			if status != 0 {
+				return fmt.Errorf("guest workspace verification exited %d: %s", status, data)
+			}
+		}
 		return v.saveStopped()
 	}); err != nil {
 		return err

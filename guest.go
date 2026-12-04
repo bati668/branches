@@ -60,10 +60,44 @@ func asset(cache string, a guestAsset) (string, error) {
 	}
 	return path, nil
 }
+
+// newc entries each start on a four-byte boundary. Stream file contents so
+// repo-sized inputs need not fit into the builder's memory.
+type cpioWriter struct {
+	out io.Writer
+	ino uint32
+}
+
+func (w *cpioWriter) entry(name string, mode uint32, size int64, data io.Reader) error {
+	if size < 0 || size > 0xffffffff {
+		return fmt.Errorf("newc entry %q is too large", name)
+	}
+	w.ino++
+	var header bytes.Buffer
+	header.WriteString("070701")
+	for _, field := range []uint32{w.ino, mode, 0, 0, 1, 0, uint32(size), 0, 0, 0, 0, uint32(len(name) + 1), 0} {
+		fmt.Fprintf(&header, "%08x", field)
+	}
+	header.WriteString(name)
+	header.WriteByte(0)
+	var zeros [3]byte
+	header.Write(zeros[:(-header.Len())&3])
+	if _, err := header.WriteTo(w.out); err != nil {
+		return err
+	}
+	if size != 0 {
+		if _, err := io.CopyN(w.out, data, size); err != nil {
+			return err
+		}
+	}
+	_, err := w.out.Write(zeros[:(-size)&3])
+	return err
+}
+
 func initRAMFS(busybox []byte) ([]byte, error) {
 	type entry struct {
 		name string
-		mode int
+		mode uint32
 		data []byte
 	}
 	var entries []entry
@@ -71,27 +105,13 @@ func initRAMFS(busybox []byte) ([]byte, error) {
 		entries = append(entries, entry{n, 040755, nil})
 	}
 	entries = append(entries, entry{"bin/busybox", 0100755, busybox}, entry{"init", 0100755, initScript}, entry{"TRAILER!!!", 0, nil})
-	var archive bytes.Buffer
-	align := func() {
-		for archive.Len()%4 != 0 {
-			archive.WriteByte(0)
-		}
-	}
-	for i, e := range entries {
-		archive.WriteString("070701")
-		for _, field := range []int{i + 1, e.mode, 0, 0, 1, 0, len(e.data), 0, 0, 0, 0, len(e.name) + 1, 0} {
-			fmt.Fprintf(&archive, "%08x", field)
-		}
-		archive.WriteString(e.name)
-		archive.WriteByte(0)
-		align()
-		archive.Write(e.data)
-		align()
-	}
 	var out bytes.Buffer
 	z := gzip.NewWriter(&out)
-	if _, err := archive.WriteTo(z); err != nil {
-		return nil, err
+	w := cpioWriter{out: z}
+	for _, e := range entries {
+		if err := w.entry(e.name, e.mode, int64(len(e.data)), bytes.NewReader(e.data)); err != nil {
+			return nil, err
+		}
 	}
 	if err := z.Close(); err != nil {
 		return nil, err
