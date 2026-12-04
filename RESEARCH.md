@@ -8,6 +8,8 @@
 
 On an Apple M1 Max with QEMU 9.1.2 ARM64 TCG, the three-pair medians were 1.676 s with one worker and 0.391 s with two. The batch with a 60-second losing candidate returned in 0.415 s. The one-second delay is an experimental control. Independent workloads can have different speedups and use up to twice the active guest memory with two workers.
 
+On an Ubuntu 24.04 Intel Xeon 6975P-C runner with x86 KVM, the three-pair medians were 1.484 s sequentially and 0.484 s with two workers. With the 60-second losing edit the call returned in 0.958 s. A second workload restored a warmed, 1 GiB Go compiler checkpoint at xxhash v2.3.0. Two candidate implementations of a seeded hash were compiled against the same upstream suite and known-answer test. Both modes selected candidate 2. One observation per mode took 11.12 s sequentially and 9.78 s in parallel, in that order. The real workload showed a smaller improvement than the controlled delay. These samples do not establish a general speedup for compilation. [KVM measurements](https://github.com/bati668/branches/actions/runs/47295822850/job/144915021848) · [Pinned xxhash experiment](compiler_test.go)
+
 **Assurance.** Lean proves that an arbitrary sequence of outcomes grants publication authority at most once and that a winner remains selected after any later events. The Go gate is compared against all 256 four-event traces over rejection, two possible winners and an infrastructure failure. VM tests exercise all-rejected rollback, cancellation, branch replacement and conditional adoption of live process state. These checks assume a working QEMU, filesystem and SQLite. [Lean model](formal/Race.lean) · [Go and VM tests](race_test.go)
 
 ## 2026-12-04 · Moving reviewed artifacts over virtio
