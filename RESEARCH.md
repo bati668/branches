@@ -1,5 +1,21 @@
 # Research log
 
+## 2026-12-04 · Moving reviewed artifacts over virtio
+
+**Question.** The previous KVM run took 23.22 s to export a 1.1 MB archive over the ISA console. Can a second device reduce end-to-end publication time while retaining the same receipt, archive bytes and integrity checks?
+
+**Probe.** On an Apple M1 Max with QEMU 9.1.2 x86 TCG, exporting a 262,417-byte archive took 1.006 s at 9,600 baud and 1.010 s at 115,200 baud in one observation per setting. The supplied x86 Linux guest discovered the additional virtio port on MMIO. The ARM guest discovered it on PCI. Port numbers differed, so the runtime resolves the name through sysfs at initialization and export. QEMU's x86 microVM hardware layout is fixed at boot. [QEMU microVM devices and limits](https://www.qemu.org/docs/master/system/i386/microvm.html) · [ARM virt machine](https://www.qemu.org/docs/master/system/arm/virt.html)
+
+**Design.** Opt in at store creation to checkpoint a machine with one additional virtio-serial port. Ordinary workers attach a null backend. On export the supervisor passes QEMU a private Unix socket descriptor. The guest streams compressed bytes through the named port while returning SHA-256 over the existing command channel. The host drains the socket concurrently, waits for QEMU to exit and the last peer descriptor to close, and checks the complete stream before file publication. No host directory is mounted. Schema 4 identifies the machine with the extra device. The CLI at `41933ec` refused that format, and both CLI revisions restored a console-only x86 store and read the same file digest. [Device configuration](vm.go) · [Transfer and verification](export.go)
+
+**Method.** A 192 MiB, one-vCPU guest holds 17 × 65,536 bytes of high-entropy data in a single regular file. Three pairs alternate route order. Each export uses the same generation receipt on the same virtio-enabled store. One arm forces the console, the other selects the configured port. The timer includes CLI launch, private checkpoint copy, VM restore, compression, transfer, digest checks, file synchronization and publication. Every archive is byte-identical across the six calls. Each payload is checked independently against its guest digest outside the timer. An additional single export uses 129 × 65,536 source bytes. [Paired workload](virtio_export_test.go)
+
+On the Apple host, ARM64 TCG medians were 3.03 s for the console and 0.69 s for virtio. The x86 TCG medians were 3.07 s and 0.80 s. The larger virtio exports took 2.42 s on ARM and 2.06 s on x86. The two architecture runs overlapped on the host. These timings describe the tested workloads on that machine.
+
+On an Ubuntu 24.04 Intel Xeon 6975P-C runner using QEMU 8.2.2 KVM, the same three pairs produced a 1,114,511-byte archive. Console publication took 28.212 s at the median and virtio took 0.249 s. The single 8,455,661-byte virtio export took 0.629 s. In the separate 1 GiB compiler workload, exporting the accepted xxhash sources took 3.81 s and a fresh host directory passed the upstream root suite and the added regression. These results include VM restore and durability costs. The latter workload involves a different checkpoint and payload. [Recorded KVM job](https://github.com/bati668/branches/actions/runs/47292894820/job/144905315828)
+
+**Assurance.** Lean proves that virtio selection requires an available device and that a legacy store selects the console automatically. Go checks all eight route decisions. Transfer tests reject truncated, extended, empty or unacknowledged streams and a guest failure after data has been written. The real-VM test hides the named guest port and checks that export fails without publishing a file. The existing archive publication proof applies to both routes after digest verification. [Route proof](formal/ExportRoute.lean) · [Publication proof](formal/Export.lean)
+
 ## 2026-12-04 · Taking reviewed source back to the host
 
 **Question.** Can a developer rebuild an agent's accepted edit in a separate checkout, without mounting the host filesystem or advancing the branch to read its output? Modal already provides sandbox file downloads. The property tested here is binding an exported directory to the generation selected by a review. [Modal filesystem access](https://modal.com/docs/guide/sandbox-files)
