@@ -129,7 +129,7 @@ git -C "$project" archive --format=tar --add-file="$scratch/project.test" HEAD >
 JSON
 ```
 
-このバイナリが検証するのはホストでコンパイルしたコードです。ゲスト内でGoソースを修正した場合は再ビルドが必要です。`git archive` は指定コミットとアーカイブ属性を使い、未追跡のファイルは明示的に追加したものだけを含めます。[Gitの仕様](https://git-scm.com/docs/git-archive)
+このバイナリが検証するのはホストでコンパイルしたコードです。ゲスト内でGoソースを修正した場合は再ビルドが必要です。テスト自体が `go` や別のコマンドを呼び出す場合は、そのコマンドもゲストに用意します。`git archive` は指定コミットとアーカイブ属性を使い、未追跡のファイルは明示的に追加したものだけを含めます。[Gitの仕様](https://git-scm.com/docs/git-archive)
 
 `--workspace-tar FILE` または `--workspace-tar -` でtar・tar.gzを読み取れます。通常ファイルの実行属性とシンボリックリンクの参照先を保持します。ハードリンクと特殊ファイルは対象外です。ベースゲストには、空の `/work` と検証に使うシェル・BusyBoxコマンドが必要です。展開したファイル、Linux、実行するプログラムは192 MiBのゲストメモリを共有します。初期化済みの枝へ後から入力を渡す場合は、1回8 MiBまでの `turn --stdin` を使えます。[実測値とGoテストの検証](RESEARCH.md#2026-12-04--booting-with-a-verified-project-workspace)
 

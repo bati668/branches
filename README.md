@@ -139,7 +139,7 @@ git -C "$project" archive --format=tar --add-file="$scratch/project.test" HEAD >
 JSON
 ```
 
-The binary tests the code compiled on the host. Edits to guest source require another build. Local credentials and untracked files enter the archive only if explicitly added or already tracked. Git applies its archive attributes. [Git archive](https://git-scm.com/docs/git-archive)
+The binary tests the code compiled on the host. Edits to guest source require another build. Tests that invoke `go`, a compiler or an external service need those dependencies in the execution environment. Local credentials and untracked files enter the archive only if explicitly added or already tracked. Git applies its archive attributes. [Git archive](https://git-scm.com/docs/git-archive)
 
 `--workspace-tar FILE` and `--workspace-tar -` accept tar or gzip-compressed tar. Regular files retain their executable flag, directories are created as needed and symbolic links retain their target text. Hard links and special files are unsupported. The base guest must provide an empty `/work`, a POSIX shell and the BusyBox utilities used for verification. The expanded workspace, guest OS and programs share 192 MiB of RAM. For an already initialized branch, `turn --stdin` accepts up to 8 MiB per call. [Measured import and real Go tests](RESEARCH.md#2026-12-04--booting-with-a-verified-project-workspace)
 
