@@ -37,6 +37,7 @@ On a Linux x86_64 host with an accessible `/dev/kvm`, install `qemu-system-x86_6
 ./branches --store .branches-kvm init --backend amd64-kvm \
   --kernel .guest-amd64/Image --initrd .guest-amd64/initrd.gz
 ./branches --store .branches-kvm turn main 'uname -m'
+./branches --store .branches-kvm info
 ```
 
 Choose `amd64-tcg` at initialization to run this guest under software emulation. Each x86 store records its backend and QEMU version, including the package build string reported by QEMU. The CLI checks the running emulator's target, KVM status and version before loading a checkpoint. Keep that QEMU build available when upgrading a host. Existing ARM64 stores continue to use their versioned `virt-9.1` machine. [QEMU microvm machine](https://www.qemu.org/docs/master/system/i386/microvm.html)
@@ -139,6 +140,8 @@ BRANCHES_GUEST=.guest go test -count=1 -v -run 'Test(VMLifecycle|InteractiveSess
 CI checks the Lean theorems, compares model decisions with the production SQLite update, and runs the Linux guest test. The guest test forks a running FIFO reader that holds a counter in its process memory, races two adoption requests, drops the candidates, collects unused images and reads the winning counter from the parent.
 
 ## Measured latency
+
+On one x86 Linux runner, a short call to a restored process took 173 ms at p50 to return a guest result with KVM and 427 ms with TCG. Including checkpoint publication and CLI exit, p50 was 293 ms with KVM and 490 ms with TCG. Both backends ran the same guest and QEMU machine configuration across ten paired trials. [Hardware-backed experiment](RESEARCH.md#2026-12-04--hardware-backed-x86-checkpoints)
 
 With four branches sharing two workers, the time between tool calls changed which policy finished the batch first. At 250 ms between calls, keeping the VM in a session took 2.60 s at p50 and checkpointing each call took 3.91 s. At 750 ms, releasing the worker after each call finished in 4.89 s and keeping it took 5.63 s. [Contention experiment](RESEARCH.md#2026-12-04--four-branches-sharing-two-workers)
 

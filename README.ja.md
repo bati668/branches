@@ -78,9 +78,12 @@ x86_64のLinuxホストで `/dev/kvm` を利用できる場合は、QEMUの `mic
 ./branches --store .branches-kvm init --backend amd64-kvm \
   --kernel .guest-amd64/Image --initrd .guest-amd64/initrd.gz
 ./branches --store .branches-kvm turn main 'uname -m'
+./branches --store .branches-kvm info
 ```
 
-ソフトウェアエミュレーションで同じゲストを使う場合は、別のストアを `--backend amd64-tcg` で初期化します。x86ストアにはバックエンドとQEMUのバージョンを保存し、復元前にCPUアーキテクチャ、KVMの有効状態、QEMUのビルドが一致することを検査します。ホスト更新時にはチェックポイントを作成したQEMUを保持してください。既存のARM64ストアは従来の `virt-9.1` で復元できます。[QEMUのmicrovm仕様](https://www.qemu.org/docs/master/system/i386/microvm.html)
+ソフトウェアエミュレーションで同じゲストを使う場合は、別のストアを `--backend amd64-tcg` で初期化します。x86ストアにはバックエンドとQEMUのバージョンを保存し、復元前にCPUアーキテクチャ、KVMの有効状態、QEMUが報告するバージョンとパッケージ表記が一致することを検査します。ホスト更新時にはチェックポイントを作成したQEMUを保持してください。既存のARM64ストアは従来の `virt-9.1` で復元できます。[QEMUのmicrovm仕様](https://www.qemu.org/docs/master/system/i386/microvm.html)
+
+x86_64のLinuxランナーで同じゲストを10組計測したところ、復元したプロセスに問い合わせる短いコマンドの応答中央値はKVMで173 ms、TCGで427 msでした。チェックポイントの保存とCLI終了までを含めると、それぞれ293 msと490 msでした。[計測条件とp95](RESEARCH.md#2026-12-04--hardware-backed-x86-checkpoints)
 
 ## 自分のリポジトリで試す
 

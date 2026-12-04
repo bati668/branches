@@ -20,12 +20,12 @@ var initScript []byte
 type guestAsset struct{ name, path, sha string }
 
 var arm64Assets = []guestAsset{
-	{"kernel", "releases/aarch64/netboot/vmlinuz-virt", "ebf299aa6829b15166008db24b076ac0a8b3e778c72ed66be488742aaf05d741"},
+	{"kernel", "releases/aarch64/netboot-3.22.8/vmlinuz-virt", "ebf299aa6829b15166008db24b076ac0a8b3e778c72ed66be488742aaf05d741"},
 	{"busybox.apk", "main/aarch64/busybox-static-1.37.0-r21.apk", "0abd6363fa000084690b08e3df5500c3ea890a641d6807666c06ad2b0fa60541"},
 }
 
 var amd64Assets = []guestAsset{
-	{"amd64-kernel", "releases/x86_64/netboot/vmlinuz-virt", "8ce908a8cb28d55adcacacf8a16609fa400e07a8826f0084ae5b13b8cb91b9ab"},
+	{"amd64-kernel", "releases/x86_64/netboot-3.22.8/vmlinuz-virt", "8ce908a8cb28d55adcacacf8a16609fa400e07a8826f0084ae5b13b8cb91b9ab"},
 	{"amd64-busybox.apk", "main/x86_64/busybox-static-1.37.0-r21.apk", "e2a8dd5f0d83411b35cb0d6940e160d43060e8687379757ef9f7ad610955f99b"},
 }
 

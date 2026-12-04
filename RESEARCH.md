@@ -1,5 +1,35 @@
 # Research log
 
+## 2026-12-04 · Hardware-backed x86 checkpoints
+
+**Question.** Can a native x86 worker restore a live Linux process, produce independent candidates and adopt the tested checkpoint using the existing CLI and Go client? How much elapsed time does hardware acceleration save for a small tool call and for a CPU-bound call on the same runner?
+
+QEMU's x86 `microvm` machine supports direct kernel boot, a serial console and virtio-mmio devices. QEMU documents limitations on moving this machine's state across versions. Branches pins each new x86 store to its backend and the QEMU version and package string observed at its first checkpoint. Before a restore it queries the target and active KVM status over QMP and checks the version. `branches info` reads the stored requirements without launching a worker. The legacy ARM64 store still uses the versioned `virt-9.1` machine. [QEMU microvm](https://www.qemu.org/docs/master/system/i386/microvm.html) · [QMP query-kvm](https://www.qemu.org/docs/master/interop/qemu-qmp-ref.html#command-query-kvm)
+
+**Method.** On one x86 Linux runner, the harness builds one Alpine amd64 kernel/initramfs pair and initializes two independent stores. Both use QEMU microvm, the qemu64 CPU model, one vCPU, 192 MiB and the same disk and serial configuration. Each store boots a FIFO server holding 41 in process memory and forks two branches. One workload increments the server's live counter. The other also hashes 4 MiB of zeroes inside the guest. For each workload, ten paired turns alternate TCG/KVM order. The test checks every counter, hash and commit receipt, then restores both final counters. Guest-response time includes admission, image copying, QEMU startup, snapshot restore and command execution. CLI time also includes checkpoint saving, synchronization, SQLite commit and process exit. Image creation and the single initial Linux boot are outside the paired turn intervals. [Benchmark](backend_test.go)
+
+On an Ubuntu 24.04 GitHub-hosted runner reporting AMD EPYC 9V74 and QEMU 8.2.2 (Ubuntu package 1:8.2.2+ds-0ubuntu1.20), every KVM launch passed the active-accelerator check. The one-time initial checkpoints took 2,151 ms under TCG and 1,889 ms under KVM. The table gives nearest-rank latency percentiles in milliseconds. With ten samples, p95 is the slowest observation. [Recorded CI job](https://github.com/bati668/branches/actions/runs/47261648322/job/144802277673)
+
+| Workload | Backend | Guest response p50 | Guest response p95 | Durable CLI turn p50 | Durable CLI turn p95 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Live process increment | TCG | 426.86 | 454.40 | 489.87 | 518.42 |
+| Live process increment | KVM | 173.46 | 280.64 | 292.81 | 418.20 |
+| Increment and 4 MiB SHA-256 | TCG | 567.69 | 579.87 | 634.23 | 644.19 |
+| Increment and 4 MiB SHA-256 | KVM | 203.82 | 289.19 | 290.00 | 389.04 |
+
+Hardware acceleration reduced median durable-turn latency by 40% for the short call and 54% for the hashing call in this run. Starting a new QEMU process, copying and restoring the image, and publishing durable state still cost hundreds of milliseconds together. These figures cover one host and sequential turns. Security isolation against hostile tenants and distributed placement have separate requirements.
+
+**Compatibility and assurance.** Lean proves that a native backend requires active KVM, that x86 resumes require the recorded QEMU version, and that a wrong legacy target or unknown profile is rejected. The Go guard agreed on 432 generated combinations. Removing the accelerator check in a disposable checkout made the comparison fail. A real-VM test changes the recorded version, observes a rejected restore with the original head and checkpoint set intact, then restores the correct version and reads the process counter. On macOS, a store created by the preceding CLI at e0fc8c5 resumed under the new binary, and the preceding binary read a newly created ARM64 store. That binary rejected an x86 store with schema version 2. [Lean model](formal/Restore.lean) · [Restore tests](backend_test.go)
+
+During additional amd64 TCG testing on an Apple M1 Max, one initial boot timed out at 60 s. Eighteen fresh stores, a rerun of the full guest suite, and 24 additional fresh stores with serial capture then succeeded. This isolated observation does not establish its cause or a host reliability rate. VM startup errors now identify the relevant QMP or guest-readiness operation.
+
+```sh
+./branches guest --arch amd64 .guest-amd64
+BRANCHES_GUEST=.guest-amd64 BRANCHES_BACKEND=amd64-kvm BRANCHES_X86_PAIRS=10 \
+  go test -count=1 -v -run 'Test(X86CheckpointVersion|X86Accelerators)$' .
+BRANCHES_LEAN=1 go test -count=1 -v -run TestRestoreConformance .
+```
+
 ## 2026-12-04 · Reviewing a repair from an external Go application
 
 **Integration question.** Can a code-repair service use Branches without linking QEMU or SQLite, and can it hand a tested candidate to a later approver without looking up a newer head? Modal documents a Go client for running sandbox processes. Here the unit returned to the application is a committed branch generation. The client runs the local CLI with argument arrays, and the host application can cancel that process through a Go context. [Modal Go example](https://modal.com/docs/guide/sandbox-spawn) · [Go process API](https://pkg.go.dev/os/exec#CommandContext)

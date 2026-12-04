@@ -58,7 +58,7 @@ func (v *vm) qmp(cmd string, args map[string]string) (json.RawMessage, error) {
 		msg["arguments"] = args
 	}
 	if err := v.enc.Encode(msg); err != nil {
-		return nil, err
+		return nil, fmt.Errorf("send QMP %s: %w", cmd, err)
 	}
 	for {
 		var reply struct {
@@ -66,7 +66,7 @@ func (v *vm) qmp(cmd string, args map[string]string) (json.RawMessage, error) {
 			Error  *struct{ Desc string } `json:"error"`
 		}
 		if err := v.dec.Decode(&reply); err != nil {
-			return nil, err
+			return nil, fmt.Errorf("read QMP %s: %w", cmd, err)
 		}
 		if reply.Error != nil {
 			return nil, errors.New(reply.Error.Desc)
@@ -80,7 +80,7 @@ func (v *vm) simple(cmd string) error { _, err := v.qmp(cmd, nil); return err }
 func (v *vm) snapshot(cmd string) error {
 	raw, err := v.qmp("human-monitor-command", map[string]string{"command-line": cmd})
 	if err != nil {
-		return err
+		return fmt.Errorf("snapshot %s: %w", cmd, err)
 	}
 	var msg string
 	if err = json.Unmarshal(raw, &msg); err != nil {
@@ -218,7 +218,7 @@ func withVM(dir, disk string, runtime vmRuntime, resume bool, deadline time.Time
 		}
 	}
 	if err = v.dec.Decode(&hello); err != nil {
-		return err
+		return fmt.Errorf("read QMP greeting: %w", err)
 	}
 	if hello.QMP == nil || hello.QMP.Version.Qemu.Major < 1 {
 		return errors.New("invalid QMP greeting")
@@ -248,7 +248,7 @@ func withVM(dir, disk string, runtime vmRuntime, resume bool, deadline time.Time
 	}
 	if !resume {
 		if _, err = v.readUntil("AB_READY"); err != nil {
-			return err
+			return fmt.Errorf("wait for guest readiness on %s: %w", p.console, err)
 		}
 	}
 	if err = fn(&v); err != nil {

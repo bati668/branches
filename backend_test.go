@@ -32,6 +32,10 @@ func TestX86CheckpointVersion(t *testing.T) {
 		t.Fatal(spec, err)
 	}
 	t.Logf("saved backend=%s QEMU=%s", spec.backend, spec.version)
+	var info map[string]string
+	if err := json.Unmarshal([]byte(h.call(t, 0, "info").stdout), &info); err != nil || info["qemu_version"] != spec.version || info["backend"] != spec.backend || info["target"] != "x86_64" {
+		t.Fatalf("invalid runtime info: %v %v", info, err)
+	}
 	if _, err = db.Exec("UPDATE vm_runtime SET qemu_version='different-build' WHERE id=1"); err != nil {
 		t.Fatal(err)
 	}

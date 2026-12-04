@@ -23,7 +23,7 @@ const usage = `branches [--store PATH] [--timeout SECONDS] COMMAND
                                        run and commit a guest command
   session [--wait DURATION] NAME       run interactive JSON commands in one VM
   adopt PARENT CHILD --at RECEIPT      adopt a reviewed checkpoint
-  head NAME | list | drop NAME ... | gc`
+  info | head NAME | list | drop NAME ... | gc`
 
 var branchName = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$")
 
@@ -125,6 +125,22 @@ func runCLI(args []string) (int, error) {
 	defer db.Close()
 	var output any
 	switch cmd {
+	case "info":
+		if len(args) != 0 {
+			return 1, errors.New("info takes no arguments")
+		}
+		r, err := loadRuntime(db)
+		if err != nil {
+			return 1, err
+		}
+		p, _ := machineFor(r.backend)
+		output = struct {
+			Backend     string `json:"backend"`
+			Target      string `json:"target"`
+			Accelerator string `json:"accelerator"`
+			Machine     string `json:"machine"`
+			QEMUVersion string `json:"qemu_version,omitempty"`
+		}{r.backend, p.arch, p.accel, p.machine, r.version}
 	case "session":
 		names, err := operands(flags, args)
 		if err != nil {
