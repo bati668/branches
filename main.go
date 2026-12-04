@@ -23,6 +23,7 @@ const usage = `branches [--store PATH] [--timeout SECONDS] COMMAND
                                        run and commit a guest command
   session [--wait DURATION] NAME       send JSON exec, trial, commit or abort requests to one VM
   adopt PARENT CHILD --at RECEIPT      adopt a reviewed checkpoint
+  export NAME --at RECEIPT OUTPUT      write /work as a verified tar.gz
   info | head NAME | list | drop NAME ... | gc`
 
 var branchName = regexp.MustCompile("^[A-Za-z0-9][A-Za-z0-9_.-]{0,95}$")
@@ -91,7 +92,7 @@ func runCLI(args []string) (int, error) {
 	}
 	flags := flag.NewFlagSet(cmd, flag.ContinueOnError)
 	var wait time.Duration
-	if cmd == "turn" || cmd == "session" {
+	if cmd == "turn" || cmd == "session" || cmd == "export" {
 		flags.DurationVar(&wait, "wait", 0, "maximum time to wait for an execution slot")
 	}
 	if cmd == "guest" {
@@ -139,6 +140,22 @@ func runCLI(args []string) (int, error) {
 	defer db.Close()
 	var output any
 	switch cmd {
+	case "export":
+		at := flags.String("at", "", "generation receipt to export")
+		names, err := operands(flags, args)
+		if err != nil {
+			return 1, err
+		}
+		if len(names) != 2 || *at == "" || wait < 0 {
+			return 1, errors.New("export [--wait DURATION] NAME --at RECEIPT OUTPUT")
+		}
+		if err := namesValid(names[:1]); err != nil {
+			return 1, err
+		}
+		output, err = exportWorkspace(store, db, names[0], *at, names[1], timeout, wait)
+		if err != nil {
+			return 1, err
+		}
 	case "info":
 		if len(args) != 0 {
 			return 1, errors.New("info takes no arguments")

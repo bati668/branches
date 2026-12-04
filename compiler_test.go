@@ -104,8 +104,34 @@ EOF`
 		t.Fatal(err)
 	}
 	t.Logf("warm_failed_trial_successful_edit_and_checkpoint_ms=%.2f", millis(start))
-	if _, err := c.Adopt(ctx, "main", review); err != nil {
+	accepted, err := c.Adopt(ctx, "main", review)
+	if err != nil {
 		t.Fatal(err)
+	}
+	bundle := filepath.Join(root, "accepted.tar.gz")
+	start = time.Now()
+	if err := c.Export(ctx, client.Review{Branch: "main", Receipt: accepted}, bundle); err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("accepted_workspace_export_ms=%.2f", millis(start))
+	// This archive contains only the pinned upstream fixture and two known
+	// test-owned edits. Rebuild it independently in a fresh host directory.
+	host := filepath.Join(root, "host-review")
+	if err := os.Mkdir(host, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if out, err := exec.Command("tar", "-xzf", bundle, "-C", host).CombinedOutput(); err != nil {
+		t.Fatalf("unpack fixture: %v: %s", err, out)
+	}
+	runHost := exec.CommandContext(ctx, "go", "test", "-count=1", "-v", ".")
+	runHost.Dir = host
+	runHost.Env = append(os.Environ(), "GOPROXY=off", "GOTOOLCHAIN=local", "CGO_ENABLED=0", "GOWORK=off")
+	out, err := runHost.CombinedOutput()
+	if err != nil || !fullPass(string(out)) || !strings.Contains(string(out), "--- PASS: TestSeededSum") {
+		t.Fatalf("host rebuild of exported review: %s %v", out, err)
+	}
+	if got := h.call(t, 0, "head", "main").stdout; got != accepted {
+		t.Fatalf("export changed head: %s", got)
 	}
 	if err := c.Evaluate(ctx, "main", func(s *client.Session) error {
 		out, err := s.Exec(suite)

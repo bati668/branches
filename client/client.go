@@ -99,6 +99,24 @@ func (c Client) Adopt(ctx context.Context, parent string, reviewed Review) (stri
 	return next, nil
 }
 
+// Export writes the reviewed workspace as a gzip-compressed tar at destination.
+// The CLI pins the receipt when it selects its private worker and verifies the
+// transfer before creating destination. Existing files are preserved.
+func (c Client) Export(ctx context.Context, reviewed Review, destination string) error {
+	if reviewed.Branch == "" || !validReceipt(reviewed.Receipt) || destination == "" {
+		return errors.New("export requires a branch, generation receipt and output path")
+	}
+	if c.Wait < 0 {
+		return errors.New("worker wait must be nonnegative")
+	}
+	args := []string{"export", "--at", reviewed.Receipt}
+	if c.Wait > 0 {
+		args = append(args, "--wait", c.Wait.String())
+	}
+	_, err := c.run(ctx, append(args, "--", reviewed.Branch, destination)...)
+	return err
+}
+
 // Drop removes the named branches in one transaction. The CLI's gc command
 // reclaims checkpoint images once they have no references.
 func (c Client) Drop(ctx context.Context, names ...string) error {

@@ -151,6 +151,19 @@ git -C "$scratch/xxhash" archive --output="$scratch/xxhash.tar" 998dce232f17418a
 
 Linuxのx86 KVMで実行する場合は、`guest` に `--arch amd64`、`init` に `--backend amd64-kvm` を追加します。ゲストにはSHA-256を照合したGo 1.26.11を同梱し、`CGO_ENABLED=0`、`GOPROXY=off`、`GOTOOLCHAIN=local` を設定します。外部モジュールが必要なプロジェクトは、vendorディレクトリもアーカイブに含めてください。統合テストではハッシュのseedを無視する変更を棄却し、新しいテストと上流テストの両方が通った候補を親に戻します。[統合テスト](compiler_test.go)
 
+## レビューしたファイルをホストに取り出す
+
+テストで確定した候補の世代を指定して、ゲストの `/work` をtar.gzとして取り出せます。次の例の `review` はテスト成功時に受け取った候補のreceiptです。採用後の親から取り出す場合は、`adopt` が返した親のreceiptを指定します。
+
+```sh
+./branches export fix-a --at "$review" accepted.tar.gz
+tar -tzf accepted.tar.gz
+```
+
+Goアプリからは `c.Export(ctx, reviewed, "accepted.tar.gz")` を呼べます。開始時に枝が別の世代に進んでいれば失敗します。取得中に枝が進んでも、選択済みの世代のコピーから読み続けます。ホストとゲストで圧縮データのSHA-256が一致した時点でファイルを公開し、既存の出力先は上書きしません。
+
+対象は `/work` のファイルとシンボリックリンクです。メモリや実行中のプロセスはVMのチェックポイントに保存されます。コピーしたVMを再開してtarを実行するため、複数ファイルを同じ時点の内容として取り出すには、書き込みを止めてからレビューを確定してください。[取り出したGoソースをホストで再ビルドするテスト](compiler_test.go)
+
 ## 休止・分岐の仕組み
 
 `--max-active` で指定した実行枠がすべて使用中のとき、既定ではすぐにエラーが返ります。`./branches turn --wait 2s candidate 'cat answer'` や `./branches session --wait 500ms candidate` を使うと、同じCLIプロセスで空き枠を待てます。待機中はVMを起動せず、イメージも複製しません。枠を要求した時点の世代を記録し、実行前に別の書き手が枝を更新した場合や同名の枝が作り直された場合は、そのコマンドを取り消します。待ち時間の上限は `--wait` とVMの残り時間の短い方です。複数の待機プロセスがある場合、実行順はホストのロックを取得した順になります。

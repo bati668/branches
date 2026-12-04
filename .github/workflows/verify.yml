@@ -78,7 +78,7 @@ jobs:
         run: |
           go build -o branches .
           ./branches guest --arch amd64 .guest-amd64
-          go test -count=1 -v -run 'Test(X86CheckpointVersion|X86Accelerators|VMDiagnostics|VMLifecycle|InteractiveSession|SessionTrials|TrialLatency|GoClientReview|WaitForWorker|SeededGoWorkspace|WorkspaceBootConflict|WorkspaceSeedTiming)$' .
+          go test -count=1 -v -run 'Test(X86CheckpointVersion|X86Accelerators|VMDiagnostics|VMLifecycle|InteractiveSession|SessionTrials|TrialLatency|GoClientReview|WaitForWorker|SeededGoWorkspace|WorkspaceBootConflict|WorkspaceSeedTiming|ReviewedWorkspaceExport)$' .
       - name: Compile and review an independent Go project inside the KVM guest
         env:
           BRANCHES_BACKEND: amd64-kvm

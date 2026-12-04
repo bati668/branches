@@ -161,6 +161,19 @@ git -C "$scratch/xxhash" archive --output="$scratch/xxhash.tar" 998dce232f17418a
 
 On Linux x86 KVM, add `--arch amd64` to `guest` and `--backend amd64-kvm` to `init`. The Go guest includes the SHA-256-pinned Linux Go 1.26.11 distribution and uses `CGO_ENABLED=0`, `GOPROXY=off` and `GOTOOLCHAIN=local`. Include vendored dependencies in the checkout if the project needs them. Size RAM for the unpacked SDK, source, build cache and compiler working set. The store records the RAM size and checks it against QEMU before restoring a VM. The integration test adds a seeded hash API, rejects the implementation that ignores its seed and adopts the version that passes both the new test and the upstream suite. [Executable example](compiler_test.go) · [Official Go releases](https://go.dev/dl/)
 
+## Export reviewed files
+
+After a successful review, export the candidate's `/work` tree with the receipt returned by that review. The following commands continue the quickstart. The CLI prints the compressed byte count, SHA-256 and receipt. Use the receipt returned by `adopt` if exporting the parent instead.
+
+```sh
+./branches export candidate --at "$review" accepted.tar.gz
+tar -tzf accepted.tar.gz
+```
+
+In Go, call `c.Export(ctx, reviewed, "accepted.tar.gz")`. A stale receipt fails at worker selection. Once selected, the private copy lets an in-flight export finish from that generation even if the named branch moves. The guest streams the archive to a temporary file on the host. The CLI verifies the digest before publishing the destination and preserves existing files. The export leaves the branch head unchanged.
+
+The archive contains the workspace files and symlink targets. Linux processes, memory and files elsewhere in the guest remain in the VM checkpoint. Because the private VM resumes to run tar, quiesce workspace writers before committing if you need a consistent multi-file build artifact. [Go source review and host rebuild](compiler_test.go)
+
 ## Execution model
 
 

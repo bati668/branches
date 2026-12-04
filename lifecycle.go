@@ -234,14 +234,13 @@ type turnResult struct {
 
 // editWorkspace publishes exactly one checkpoint if work requests a commit.
 // Commands within an edit share a private VM. The original head stays visible until CAS.
-func editWorkspace(dir string, db *sql.DB, name string, deadline time.Time, wait time.Duration, work func(*vm) (bool, error)) (*string, error) {
-	var submitted string
-	if wait > 0 {
+func editWorkspace(dir string, db *sql.DB, name, expected string, deadline time.Time, wait time.Duration, work func(*vm) (bool, error)) (*string, error) {
+	if wait > 0 && expected == "" {
 		h, err := lookup(db, name)
 		if err != nil {
 			return nil, err
 		}
-		submitted = h.receipt()
+		expected = h.receipt()
 	}
 	slot, err := lease(dir, wait, deadline)
 	if err != nil {
@@ -257,7 +256,7 @@ func editWorkspace(dir string, db *sql.DB, name string, deadline time.Time, wait
 	if err != nil {
 		return nil, err
 	}
-	if submitted != "" && prev.receipt() != submitted {
+	if expected != "" && prev.receipt() != expected {
 		return nil, errHeadMoved
 	}
 	if !time.Now().Before(deadline) {
@@ -321,7 +320,7 @@ func editWorkspace(dir string, db *sql.DB, name string, deadline time.Time, wait
 func turn(dir string, db *sql.DB, name, command string, input []byte, timeout, wait time.Duration) (turnResult, error) {
 	var result turnResult
 	start := time.Now()
-	receipt, err := editWorkspace(dir, db, name, start.Add(timeout), wait, func(v *vm) (bool, error) {
+	receipt, err := editWorkspace(dir, db, name, "", start.Add(timeout), wait, func(v *vm) (bool, error) {
 		var err error
 		result.status, result.response, err = v.executeWithInput(command, input)
 		result.GuestMS = millis(start)

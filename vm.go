@@ -143,28 +143,40 @@ func (v *vm) readUntil(prefix string) (string, error) {
 	}
 	return "", io.ErrUnexpectedEOF
 }
-func (v *vm) execute(command string) (int, []byte, error) {
+func (v *vm) startCommand(command string) (string, error) {
 	payload := base64.StdEncoding.EncodeToString([]byte(command))
 	if len(payload) > 65536 {
-		return 1, nil, errors.New("command exceeds the 64 KiB encoded limit")
+		return "", errors.New("command exceeds the 64 KiB encoded limit")
 	}
 	id, err := randomID()
 	if err != nil {
-		return 1, nil, err
+		return "", err
 	}
 	if v.pausedAtCheckpoint {
 		if err := v.simple("cont"); err != nil {
-			return 1, nil, err
+			return "", err
 		}
 		v.pausedAtCheckpoint = false
 	}
 	if _, err = fmt.Fprintf(v.serial, "%s %s\n", id, payload); err != nil {
-		return 1, nil, err
+		return "", err
 	}
-	line, err := v.readUntil("AB_RESULT " + id + " ")
+	return "AB_RESULT " + id + " ", nil
+}
+
+func (v *vm) execute(command string) (int, []byte, error) {
+	result, err := v.startCommand(command)
 	if err != nil {
 		return 1, nil, err
 	}
+	line, err := v.readUntil(result)
+	if err != nil {
+		return 1, nil, err
+	}
+	return decodeResult(line)
+}
+
+func decodeResult(line string) (int, []byte, error) {
 	status, data, ok := strings.Cut(line, " ")
 	code, err := strconv.Atoi(status)
 	if !ok || err != nil || code < 0 || code > 255 {
