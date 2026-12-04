@@ -233,7 +233,7 @@ func withVM(dir, disk string, runtime vmRuntime, resume bool, deadline time.Time
 		return err
 	}
 	cmd := exec.Command(exe, "_supervise", strconv.Itoa(len(files)), runtime.backend, "-machine", p.machine, "-accel", p.accel,
-		"-cpu", p.cpu, "-m", fmt.Sprintf("%dM", guestMemoryMiB), "-smp", "1", "-nodefaults", "-display", "none", "-nic", "none", "-no-reboot", "-S",
+		"-cpu", p.cpu, "-m", fmt.Sprintf("%dM", runtime.memoryMiB), "-smp", "1", "-nodefaults", "-display", "none", "-nic", "none", "-no-reboot", "-S",
 		"-kernel", "Image", "-initrd", "initrd.gz", "-append", "console="+p.console+" quiet panic=-1 rdinit=/init",
 		"-drive", "if=none,id=state,format=qcow2,file="+disk, "-device", "virtio-blk-device,drive=state",
 		"-chardev", "socket,id=serial,fd=3", "-serial", "chardev:serial", "-chardev", "socket,id=management,fd=4", "-mon", "chardev=management,mode=control")
@@ -296,7 +296,7 @@ func withVM(dir, disk string, runtime vmRuntime, resume bool, deadline time.Time
 		return err
 	}
 	if !runtime.accepts(v.observed, resume) {
-		return fmt.Errorf("incompatible VM for %s (saved QEMU %q, observed %s QEMU %q KVM enabled=%t)", runtime.backend, runtime.version, v.observed.arch, v.observed.version, v.observed.kvm)
+		return fmt.Errorf("incompatible VM for %s (saved QEMU %q RAM %d MiB, observed %s QEMU %q KVM enabled=%t RAM %d bytes)", runtime.backend, runtime.version, runtime.memoryMiB, v.observed.arch, v.observed.version, v.observed.kvm, v.observed.baseMemory)
 	}
 	if resume {
 		if err = v.snapshot("loadvm branch"); err != nil {

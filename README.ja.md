@@ -131,7 +131,25 @@ JSON
 
 このバイナリが検証するのはホストでコンパイルしたコードです。ゲスト内でGoソースを修正した場合は再ビルドが必要です。テスト自体が `go` や別のコマンドを呼び出す場合は、そのコマンドもゲストに用意します。`git archive` は指定コミットとアーカイブ属性を使い、未追跡のファイルは明示的に追加したものだけを含めます。[Gitの仕様](https://git-scm.com/docs/git-archive)
 
-`--workspace-tar FILE` または `--workspace-tar -` でtar・tar.gzを読み取れます。通常ファイルの実行属性とシンボリックリンクの参照先を保持します。ハードリンクと特殊ファイルは対象外です。ベースゲストには、空の `/work` と検証に使うシェル・BusyBoxコマンドが必要です。展開したファイル、Linux、実行するプログラムは192 MiBのゲストメモリを共有します。初期化済みの枝へ後から入力を渡す場合は、1回8 MiBまでの `turn --stdin` を使えます。[実測値とGoテストの検証](RESEARCH.md#2026-12-04--booting-with-a-verified-project-workspace)
+`--workspace-tar FILE` または `--workspace-tar -` でtar・tar.gzを読み取れます。通常ファイルの実行属性とシンボリックリンクの参照先を保持します。ハードリンクと特殊ファイルは対象外です。ベースゲストには、空の `/work` と検証に使うシェル・BusyBoxコマンドが必要です。展開したファイル、Linux、実行するプログラムは`init --memory-mib` で指定したゲストメモリ（既定192 MiB）を共有します。初期化済みの枝へ後から入力を渡す場合は、1回8 MiBまでの `turn --stdin` を使えます。[実測値とGoテストの検証](RESEARCH.md#2026-12-04--booting-with-a-verified-project-workspace)
+
+## 分岐したVMでGoソースをビルドする
+
+修正候補がいくつもある場合、最初のVMで一度ビルドし、そのキャッシュを含む状態から各候補を分岐できます。次の例ではxxhashのソースをゲスト内でコンパイルします。ルートパッケージのテストには、子プロセスで再び `go test` を起動するインライン化の検査も含まれます。Branchesのディレクトリから実行してください。
+
+```sh
+scratch=$(mktemp -d)
+git clone --depth 1 --branch v2.3.0 https://github.com/cespare/xxhash.git "$scratch/xxhash"
+git -C "$scratch/xxhash" archive --output="$scratch/xxhash.tar" 998dce232f17418a7a5721ecf87ca714025a3243
+./branches guest --go --cache "$scratch/assets" "$scratch/go-guest"
+./branches --store "$scratch/go-store" init --memory-mib 1024 \
+  --kernel "$scratch/go-guest/Image" --initrd "$scratch/go-guest/initrd.gz" \
+  --workspace-tar "$scratch/xxhash.tar"
+./branches --store "$scratch/go-store" --timeout 540 turn main 'go test -count=1 .'
+./branches --store "$scratch/go-store" fork main candidate
+```
+
+Linuxのx86 KVMで実行する場合は、`guest` に `--arch amd64`、`init` に `--backend amd64-kvm` を追加します。ゲストにはSHA-256を照合したGo 1.26.11を同梱し、`CGO_ENABLED=0`、`GOPROXY=off`、`GOTOOLCHAIN=local` を設定します。外部モジュールが必要なプロジェクトは、vendorディレクトリもアーカイブに含めてください。統合テストではハッシュのseedを無視する変更を棄却し、新しいテストと上流テストの両方が通った候補を親に戻します。[統合テスト](compiler_test.go)
 
 ## 休止・分岐の仕組み
 

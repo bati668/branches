@@ -1,6 +1,7 @@
 package main
 
 import (
+	"archive/tar"
 	"bytes"
 	"compress/gzip"
 	"crypto/sha256"
@@ -11,7 +12,9 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
+	"strings"
 )
 
 //go:embed demo/guest-init
@@ -29,6 +32,13 @@ var amd64Assets = []guestAsset{
 	{"amd64-busybox.apk", "main/x86_64/busybox-static-1.37.0-r21.apk", "e2a8dd5f0d83411b35cb0d6940e160d43060e8687379757ef9f7ad610955f99b"},
 }
 
+const goGuestVersion = "go1.26.11"
+
+var goGuestSHA = map[string]string{
+	"arm64": "6c2f29b458b5add0835f18b776f69c8881a6d88428f1484a6da55755e620757e",
+	"amd64": "9849f4e04ee35303714e34fbc3ac8ab44ea3e448a95aa182f91e3b9b79c710ec",
+}
+
 func asset(cache string, a guestAsset) (string, error) {
 	path := filepath.Join(cache, a.name)
 	source := path
@@ -40,17 +50,27 @@ func asset(cache string, a guestAsset) (string, error) {
 		source = f.Name()
 		f.Close()
 		defer os.Remove(source)
-		if err = runTool("curl", "-fsSL", "--retry", "2", "https://dl-cdn.alpinelinux.org/alpine/v3.22/"+a.path, "-o", source); err != nil {
+		url := a.path
+		if !strings.HasPrefix(url, "https://") {
+			url = "https://dl-cdn.alpinelinux.org/alpine/v3.22/" + url
+		}
+		if err = runTool("curl", "-fsSL", "--retry", "2", url, "-o", source); err != nil {
 			return "", err
 		}
 	} else if err != nil {
 		return "", err
 	}
-	data, err := os.ReadFile(source)
+	download, err := os.Open(source)
 	if err != nil {
 		return "", err
 	}
-	if fmt.Sprintf("%x", sha256.Sum256(data)) != a.sha {
+	hash := sha256.New()
+	_, err = io.Copy(hash, download)
+	download.Close()
+	if err != nil {
+		return "", err
+	}
+	if fmt.Sprintf("%x", hash.Sum(nil)) != a.sha {
 		return "", fmt.Errorf("unexpected SHA-256 for %s", source)
 	}
 	if source != path {
@@ -118,7 +138,61 @@ func initRAMFS(busybox []byte) ([]byte, error) {
 	}
 	return out.Bytes(), nil
 }
-func buildGuest(output, cache, arch string) error {
+
+// Write a second initramfs member from the checksum-pinned Linux distribution.
+func writeGoSDK(out io.Writer, archive string) error {
+	f, err := os.Open(archive)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	gz, err := gzip.NewReader(f)
+	if err != nil {
+		return err
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	z := gzip.NewWriter(out)
+	w := cpioWriter{out: z}
+	for _, name := range []string{"usr", "usr/local"} {
+		if err := w.entry(name, 0040755, 0, nil); err != nil {
+			return err
+		}
+	}
+	for {
+		h, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return err
+		}
+		name := strings.TrimSuffix(h.Name, "/")
+		if (name != "go" && !strings.HasPrefix(name, "go/")) || path.Clean(name) != name {
+			return fmt.Errorf("invalid Go distribution path %q", h.Name)
+		}
+		mode := uint32(0100644)
+		switch h.Typeflag {
+		case tar.TypeDir:
+			mode = 0040755
+		case tar.TypeReg:
+			if h.Mode&0111 != 0 {
+				mode = 0100755
+			}
+		default:
+			return fmt.Errorf("unsupported Go distribution entry %q", h.Name)
+		}
+		if err := w.entry("usr/local/"+name, mode, h.Size, tr); err != nil {
+			return err
+		}
+	}
+	if err := w.entry("TRAILER!!!", 0, 0, nil); err != nil {
+		return err
+	}
+	return z.Close()
+}
+
+func buildGuest(output, cache, arch string, goSDK bool) error {
 	assets := arm64Assets
 	switch arch {
 	case "arm64":
@@ -175,6 +249,35 @@ func buildGuest(output, cache, arch string) error {
 	}
 	if err = os.MkdirAll(output, 0755); err != nil {
 		return err
+	}
+	if goSDK {
+		name := goGuestVersion + ".linux-" + arch + ".tar.gz"
+		archive, err := asset(cache, guestAsset{name, "https://dl.google.com/go/" + name, goGuestSHA[arch]})
+		if err != nil {
+			return err
+		}
+		f, err := os.CreateTemp(output, ".initrd-*")
+		if err != nil {
+			return err
+		}
+		defer os.Remove(f.Name())
+		defer f.Close()
+		if _, err := f.Write(initrd); err != nil {
+			return err
+		}
+		if err := writeGoSDK(f, archive); err != nil {
+			return err
+		}
+		if err := f.Chmod(0644); err != nil {
+			return err
+		}
+		if err := f.Close(); err != nil {
+			return err
+		}
+		if err := os.WriteFile(filepath.Join(output, "Image"), image, 0644); err != nil {
+			return err
+		}
+		return os.Rename(f.Name(), filepath.Join(output, "initrd.gz"))
 	}
 	if err = os.WriteFile(filepath.Join(output, "Image"), image, 0644); err != nil {
 		return err

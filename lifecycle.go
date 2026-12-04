@@ -25,14 +25,17 @@ func syncPath(path string) error {
 	defer f.Close()
 	return f.Sync()
 }
-func initStore(dir, kernel, initrd, backend string, slots int, timeout time.Duration, workspace io.Reader) error {
+func initStore(dir, kernel, initrd, backend string, slots int, memoryMiB int64, timeout time.Duration, workspace io.Reader) error {
 	if _, ok := machineFor(backend); !ok {
 		return fmt.Errorf("unknown backend %q", backend)
 	}
 	if backend == "amd64-kvm" && runtime.GOOS != "linux" {
 		return errors.New("amd64-kvm requires an x86 Linux host with access to /dev/kvm")
 	}
-	profile := vmRuntime{backend: backend}
+	if !validMemoryMiB(memoryMiB) {
+		return errors.New("--memory-mib must be positive and representable in bytes")
+	}
+	profile := vmRuntime{backend: backend, memoryMiB: memoryMiB}
 	if kernel == "" || initrd == "" || slots < 1 || slots > 256 {
 		return errors.New("init requires --kernel, --initrd and 1…256 execution slots")
 	}
@@ -66,7 +69,7 @@ func initStore(dir, kernel, initrd, backend string, slots int, timeout time.Dura
 	image := id + ".qcow2"
 	var verify string
 	if workspace != nil {
-		verify, err = seedWorkspace(filepath.Join(staging, "initrd.gz"), workspace, id)
+		verify, err = seedWorkspace(filepath.Join(staging, "initrd.gz"), workspace, id, memoryMiB)
 		if err != nil {
 			return fmt.Errorf("prepare workspace: %w", err)
 		}

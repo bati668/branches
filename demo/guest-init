@@ -1,6 +1,10 @@
 #!/bin/busybox sh
 export PATH=/bin
 /bin/busybox --install -s /bin
+if [ -x /usr/local/go/bin/go ]; then
+    export PATH=/usr/local/go/bin:/bin HOME=/root CGO_ENABLED=0 GOPROXY=off GOTOOLCHAIN=local
+    mkdir -p "$HOME"
+fi
 mount -t proc proc /proc
 mount -t sysfs sysfs /sys
 mount -t devtmpfs devtmpfs /dev

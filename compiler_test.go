@@ -1,0 +1,120 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/bati668/branches/client"
+)
+
+// Exercise both the Go command and the subprocess launched by upstream TestInlining.
+func TestGoCompilerCheckpoint(t *testing.T) {
+	guest := os.Getenv("BRANCHES_GO_GUEST")
+	if guest == "" {
+		t.Skip("set BRANCHES_GO_GUEST and BRANCHES_XXHASH_REPO to exercise a Go guest")
+	}
+	repo := os.Getenv("BRANCHES_XXHASH_REPO")
+	if repo == "" {
+		t.Fatal("set BRANCHES_XXHASH_REPO to a checkout containing the fixture commit")
+	}
+	backend := os.Getenv("BRANCHES_BACKEND")
+	if backend == "" {
+		backend = defaultBackend
+	}
+	root := t.TempDir()
+	archive := filepath.Join(root, "xxhash.tar")
+	h := harness{bin: filepath.Join(root, "branches"), dir: filepath.Join(root, "store")}
+	if out, err := exec.Command("git", "-C", repo, "archive", "--output="+archive, "998dce232f17418a7a5721ecf87ca714025a3243").CombinedOutput(); err != nil {
+		t.Fatalf("archive pinned source: %s %v", out, err)
+	}
+	if out, err := exec.Command("go", "build", "-o", h.bin, ".").CombinedOutput(); err != nil {
+		t.Fatalf("build: %s %v", out, err)
+	}
+	h.call(t, 0, "--timeout", "120", "init", "--backend", backend, "--kernel", filepath.Join(guest, "Image"),
+		"--initrd", filepath.Join(guest, "initrd.gz"), "--workspace-tar", archive, "--memory-mib", "1024")
+	var info struct {
+		Memory int64 `json:"memory_mib"`
+	}
+	if err := json.Unmarshal([]byte(h.call(t, 0, "info").stdout), &info); err != nil || info.Memory != 1024 {
+		t.Fatal(info, err)
+	}
+
+	const suite = "go test -count=1 -v ."
+	fullPass := func(out string) bool {
+		return strings.Contains(out, "--- PASS: TestInlining") && strings.Contains(out, "\nPASS\n")
+	}
+	coldStart := time.Now()
+	cold := h.call(t, 0, "--timeout", "540", "turn", "main", "go version && "+suite)
+	if !strings.Contains(cold.stdout, goGuestVersion+" linux/") || !fullPass(cold.stdout) {
+		t.Fatalf("cold build: %s", cold.stdout)
+	}
+	t.Logf("backend=%s guest_go=%s cold_build_test_and_checkpoint_ms=%.2f", backend, goGuestVersion, millis(coldStart))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Minute)
+	defer cancel()
+	c := client.Client{Binary: h.bin, Store: h.dir}
+	if err := c.Fork(ctx, "main", "candidate", "control"); err != nil {
+		t.Fatal(err)
+	}
+	const spec = `cat > seeded_sum_test.go <<'EOF'
+package xxhash
+import "testing"
+func TestSeededSum(t *testing.T) {
+	if got := Sum64WithSeed(nil, 123); got != 0xe0db84de91f3e198 { t.Fatalf("seed ignored: %x", got) }
+}
+EOF`
+	const bad = `cat > seeded_sum.go <<'EOF'
+package xxhash
+func Sum64WithSeed(p []byte, seed uint64) uint64 { return Sum64(p) }
+EOF`
+	const good = `cat > seeded_sum.go <<'EOF'
+package xxhash
+func Sum64WithSeed(p []byte, seed uint64) uint64 {
+	d := NewWithSeed(seed)
+	d.Write(p)
+	return d.Sum64()
+}
+EOF`
+	start := time.Now()
+	review, err := c.Review(ctx, "candidate", func(s *client.Session) error {
+		out, err := s.Trial(spec + "\n" + bad + "\n" + suite)
+		var failure *client.CommandError
+		if !errors.As(err, &failure) || failure.Status != 1 || !strings.Contains(string(out), "seed ignored:") {
+			return fmt.Errorf("unexpected bad candidate result: %s %v", out, err)
+		}
+		out, err = s.Exec("set -e\ntest ! -e seeded_sum.go && test ! -e seeded_sum_test.go\n" + spec + "\n" + good + "\n" + suite)
+		if err != nil || !fullPass(string(out)) || !strings.Contains(string(out), "--- PASS: TestSeededSum") {
+			return fmt.Errorf("candidate build and test: %s %v", out, err)
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Logf("warm_failed_trial_successful_edit_and_checkpoint_ms=%.2f", millis(start))
+	if _, err := c.Adopt(ctx, "main", review); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Evaluate(ctx, "main", func(s *client.Session) error {
+		out, err := s.Exec(suite)
+		if err != nil || !fullPass(string(out)) || !strings.Contains(string(out), "--- PASS: TestSeededSum") {
+			return fmt.Errorf("adopted source: %s %v", out, err)
+		}
+		return nil
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.Evaluate(ctx, "control", func(s *client.Session) error {
+		_, err := s.Exec("test ! -e seeded_sum.go && test ! -e seeded_sum_test.go")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+}

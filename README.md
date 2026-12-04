@@ -141,7 +141,25 @@ JSON
 
 The binary tests the code compiled on the host. Edits to guest source require another build. Tests that invoke `go`, a compiler or an external service need those dependencies in the execution environment. Local credentials and untracked files enter the archive only if explicitly added or already tracked. Git applies its archive attributes. [Git archive](https://git-scm.com/docs/git-archive)
 
-`--workspace-tar FILE` and `--workspace-tar -` accept tar or gzip-compressed tar. Regular files retain their executable flag, directories are created as needed and symbolic links retain their target text. Hard links and special files are unsupported. The base guest must provide an empty `/work`, a POSIX shell and the BusyBox utilities used for verification. The expanded workspace, guest OS and programs share 192 MiB of RAM. For an already initialized branch, `turn --stdin` accepts up to 8 MiB per call. [Measured import and real Go tests](RESEARCH.md#2026-12-04--booting-with-a-verified-project-workspace)
+`--workspace-tar FILE` and `--workspace-tar -` accept tar or gzip-compressed tar. Regular files retain their executable flag, directories are created as needed and symbolic links retain their target text. Hard links and special files are unsupported. The base guest must provide an empty `/work`, a POSIX shell and the BusyBox utilities used for verification. The expanded workspace, guest OS and programs share the RAM set by `init --memory-mib` (default 192 MiB). For an already initialized branch, `turn --stdin` accepts up to 8 MiB per call. [Measured import and real Go tests](RESEARCH.md#2026-12-04--booting-with-a-verified-project-workspace)
+
+## Compile Go source inside a branch
+
+A coding agent can start each candidate with a populated Go build cache. This example builds the complete root package of xxhash, including its test that invokes the compiler again. Run it from the Branches checkout.
+
+```sh
+scratch=$(mktemp -d)
+git clone --depth 1 --branch v2.3.0 https://github.com/cespare/xxhash.git "$scratch/xxhash"
+git -C "$scratch/xxhash" archive --output="$scratch/xxhash.tar" 998dce232f17418a7a5721ecf87ca714025a3243
+./branches guest --go --cache "$scratch/assets" "$scratch/go-guest"
+./branches --store "$scratch/go-store" init --memory-mib 1024 \
+  --kernel "$scratch/go-guest/Image" --initrd "$scratch/go-guest/initrd.gz" \
+  --workspace-tar "$scratch/xxhash.tar"
+./branches --store "$scratch/go-store" --timeout 540 turn main 'go test -count=1 .'
+./branches --store "$scratch/go-store" fork main candidate
+```
+
+On Linux x86 KVM, add `--arch amd64` to `guest` and `--backend amd64-kvm` to `init`. The Go guest includes the SHA-256-pinned Linux Go 1.26.11 distribution and uses `CGO_ENABLED=0`, `GOPROXY=off` and `GOTOOLCHAIN=local`. Include vendored dependencies in the checkout if the project needs them. Size RAM for the unpacked SDK, source, build cache and compiler working set. The store records the RAM size and checks it against QEMU before restoring a VM. The integration test adds a seeded hash API, rejects the implementation that ignores its seed and adopts the version that passes both the new test and the upstream suite. [Executable example](compiler_test.go) · [Official Go releases](https://go.dev/dl/)
 
 ## Execution model
 
@@ -189,4 +207,4 @@ On Apple Silicon with QEMU TCG, the Go CLI adopted a reviewed checkpoint in **7.
 
 Branches runs offline on one host using QEMU with TCG or Linux KVM. It is a prototype for trusted local experiments. The guest has no virtual NIC or shared host directory. A snapshot contains the parent's memory, including any secrets loaded before the fork. Hostile multi-tenant isolation, external side effects and distributed worker recovery require separate mechanisms. [QEMU security model](https://www.qemu.org/docs/master/system/security.html)
 
-The project is MIT licensed. Linux, BusyBox and QEMU retain their own licenses.
+The project is MIT licensed. Linux, BusyBox, QEMU and the optional Go distribution retain their own licenses.

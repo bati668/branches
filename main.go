@@ -16,8 +16,8 @@ import (
 
 const usage = `branches [--store PATH] [--timeout SECONDS] COMMAND
 
-  guest [--arch arm64|amd64] [--cache DIR] OUTPUT  build an offline Linux guest
-  init --kernel IMAGE --initrd INITRD [--workspace-tar FILE|-] [--backend arm64-tcg|amd64-tcg|amd64-kvm] [--max-active N]
+  guest [--arch arm64|amd64] [--cache DIR] [--go] OUTPUT  build an offline Linux guest
+  init --kernel IMAGE --initrd INITRD [--workspace-tar FILE|-] [--backend arm64-tcg|amd64-tcg|amd64-kvm] [--memory-mib N] [--max-active N]
   fork PARENT NAME [NAME ...]          create dormant branches
   turn [--wait DURATION] [--stdin] [--metrics] NAME SHELL_COMMAND
                                        run and commit a guest command
@@ -97,18 +97,20 @@ func runCLI(args []string) (int, error) {
 	if cmd == "guest" {
 		cache := flags.String("cache", "", "verified asset directory")
 		arch := flags.String("arch", "arm64", "guest architecture")
+		goSDK := flags.Bool("go", false, "include the pinned Linux Go toolchain")
 		if err := flags.Parse(args); err != nil {
 			return 1, err
 		}
 		if flags.NArg() != 1 {
 			return 1, errors.New("guest [--cache DIR] OUTPUT")
 		}
-		return 0, buildGuest(flags.Arg(0), *cache, *arch)
+		return 0, buildGuest(flags.Arg(0), *cache, *arch, *goSDK)
 	}
 	if cmd == "init" {
 		kernel := flags.String("kernel", "", "Linux kernel")
 		initrd := flags.String("initrd", "", "initial RAM disk")
 		slots := flags.Int("max-active", 4, "execution slots")
+		memory := flags.Int64("memory-mib", defaultMemoryMiB, "RAM per active guest in MiB")
 		backend := flags.String("backend", defaultBackend, "checkpoint runtime")
 		workspace := flags.String("workspace-tar", "", "seed /work at boot from tar or tar.gz (use - for stdin)")
 		if err := flags.Parse(args); err != nil {
@@ -128,7 +130,7 @@ func runCLI(args []string) (int, error) {
 			defer file.Close()
 			input = file
 		}
-		return 0, initStore(store, *kernel, *initrd, *backend, *slots, timeout, input)
+		return 0, initStore(store, *kernel, *initrd, *backend, *slots, *memory, timeout, input)
 	}
 	db, err := openStore(store, "")
 	if err != nil {
@@ -152,7 +154,8 @@ func runCLI(args []string) (int, error) {
 			Accelerator string `json:"accelerator"`
 			Machine     string `json:"machine"`
 			QEMUVersion string `json:"qemu_version,omitempty"`
-		}{r.backend, p.arch, p.accel, p.machine, r.version}
+			MemoryMiB   int64  `json:"memory_mib"`
+		}{r.backend, p.arch, p.accel, p.machine, r.version, r.memoryMiB}
 	case "session":
 		names, err := operands(flags, args)
 		if err != nil {

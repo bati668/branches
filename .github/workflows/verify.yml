@@ -79,3 +79,12 @@ jobs:
           go build -o branches .
           ./branches guest --arch amd64 .guest-amd64
           go test -count=1 -v -run 'Test(X86CheckpointVersion|X86Accelerators|VMDiagnostics|VMLifecycle|InteractiveSession|SessionTrials|TrialLatency|GoClientReview|WaitForWorker|SeededGoWorkspace|WorkspaceBootConflict|WorkspaceSeedTiming)$' .
+      - name: Compile and review an independent Go project inside the KVM guest
+        env:
+          BRANCHES_BACKEND: amd64-kvm
+          BRANCHES_GO_GUEST: .guest-go
+        run: |
+          ./branches guest --go --arch amd64 .guest-go
+          git init -q "$RUNNER_TEMP/xxhash"
+          git -C "$RUNNER_TEMP/xxhash" fetch --depth=1 https://github.com/cespare/xxhash.git 998dce232f17418a7a5721ecf87ca714025a3243
+          BRANCHES_XXHASH_REPO="$RUNNER_TEMP/xxhash" go test -count=1 -v -timeout 12m -run '^TestGoCompilerCheckpoint$' .

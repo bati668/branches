@@ -33,7 +33,7 @@ func TestX86CheckpointVersion(t *testing.T) {
 		t.Fatal(spec, err)
 	}
 	t.Logf("saved backend=%s QEMU=%s", spec.backend, spec.version)
-	var info map[string]string
+	var info map[string]any
 	if err := json.Unmarshal([]byte(h.call(t, 0, "info").stdout), &info); err != nil || info["qemu_version"] != spec.version || info["backend"] != spec.backend || info["target"] != "x86_64" {
 		t.Fatalf("invalid runtime info: %v %v", info, err)
 	}
@@ -121,8 +121,8 @@ func TestRestoreConformance(t *testing.T) {
 			}
 			return s
 		}
-		r := vmRuntime{backend: f[0], version: version(f[1])}
-		o := observedVM{arch: f[2], kvm: f[3] == "true", version: version(f[4])}
+		r := vmRuntime{backend: f[0], version: version(f[1]), memoryMiB: defaultMemoryMiB}
+		o := observedVM{arch: f[2], kvm: f[3] == "true", version: version(f[4]), baseMemory: defaultMemoryMiB << 20}
 		if r.accepts(o, f[5] == "true") != (f[6] == "true") {
 			t.Fatalf("mismatch: %s", line)
 		}
@@ -171,5 +171,76 @@ func TestVMDiagnostics(t *testing.T) {
 	}
 	if h.call(t, 0, "head", "main").stdout != before {
 		t.Fatal("failed launch changed the branch")
+	}
+}
+
+func TestCheckpointMemoryFormat(t *testing.T) {
+	for _, backend := range []string{defaultBackend, "amd64-tcg", "amd64-kvm"} {
+		for _, memory := range []int64{defaultMemoryMiB, 1024} {
+			t.Run(fmt.Sprintf("%s-%d", backend, memory), func(t *testing.T) {
+				dir := t.TempDir()
+				db, err := openStore(dir, "test.qcow2")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer db.Close()
+				saved := vmRuntime{backend: backend, version: "9.1.2", memoryMiB: memory}
+				if err := saveRuntime(db, saved); err != nil {
+					t.Fatal(err)
+				}
+				var version int
+				if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
+					t.Fatal(err)
+				}
+				wantVersion := 3
+				if memory == defaultMemoryMiB {
+					wantVersion = 2
+					if backend == defaultBackend {
+						wantVersion = 1
+						saved.version = ""
+					}
+				}
+				if version != wantVersion {
+					t.Fatalf("schema %d, want %d", version, wantVersion)
+				}
+				reopened, err := openStore(dir, "")
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer reopened.Close()
+				got, err := loadRuntime(reopened)
+				if err != nil || got != saved {
+					t.Fatalf("got %+v, want %+v: %v", got, saved, err)
+				}
+			})
+		}
+	}
+}
+
+func TestMemoryConformance(t *testing.T) {
+	if os.Getenv("BRANCHES_LEAN") == "" {
+		t.Skip("set BRANCHES_LEAN=1 with Lean on PATH")
+	}
+	raw, err := exec.Command("lean", "-DwarningAsError=true", "--run", "formal/Memory.lean").CombinedOutput()
+	if err != nil {
+		t.Fatalf("Lean: %v\n%s", err, raw)
+	}
+	seen := make(map[[2]int64]bool)
+	for _, row := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var mib, bytes int64
+		var want bool
+		if _, err := fmt.Sscan(row, &mib, &bytes, &want); err != nil {
+			t.Fatal(row, err)
+		}
+		r := vmRuntime{backend: defaultBackend, memoryMiB: mib}
+		o := observedVM{arch: "aarch64", version: "9.1.2", baseMemory: bytes}
+		key := [2]int64{mib, bytes}
+		if seen[key] || r.accepts(o, true) != want {
+			t.Fatal(row)
+		}
+		seen[key] = true
+	}
+	if len(seen) != 56 {
+		t.Fatalf("got %d memory comparisons", len(seen))
 	}
 }

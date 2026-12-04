@@ -234,7 +234,7 @@ func TestWorkspaceInput(t *testing.T) {
 		if err := os.WriteFile(file, nil, 0600); err != nil {
 			t.Fatal(err)
 		}
-		if _, err := seedWorkspace(file, bytes.NewReader(data), "test"); err == nil {
+		if _, err := seedWorkspace(file, bytes.NewReader(data), "test", defaultMemoryMiB); err == nil {
 			t.Fatal("accepted incomplete or corrupt tar")
 		}
 	}

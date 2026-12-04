@@ -13,17 +13,15 @@ import (
 	"strings"
 )
 
-// Both the expanded boot image and the guest workload must fit in this RAM.
-const guestMemoryMiB = 192
-
 type workspaceBudget struct {
-	dst  io.Writer
-	left int64
+	dst       io.Writer
+	left      int64
+	memoryMiB int64
 }
 
 func (b *workspaceBudget) Write(p []byte) (int, error) {
 	if int64(len(p)) > b.left {
-		return 0, fmt.Errorf("expanded workspace layer exceeds %d MiB of guest RAM", guestMemoryMiB)
+		return 0, fmt.Errorf("expanded workspace layer exceeds %d MiB of guest RAM", b.memoryMiB)
 	}
 	n, err := b.dst.Write(p)
 	b.left -= int64(n)
@@ -149,7 +147,7 @@ func (missingTarTrailer) Read([]byte) (int, error) {
 
 // Write a second compressed newc archive to the private boot image. Linux
 // expands concatenated initramfs members during boot. The host extracts none.
-func seedWorkspace(initrd string, input io.Reader, id string) (string, error) {
+func seedWorkspace(initrd string, input io.Reader, id string, memoryMiB int64) (string, error) {
 	src := bufio.NewReader(input)
 	magic, err := src.Peek(2)
 	if err != nil {
@@ -170,7 +168,7 @@ func seedWorkspace(initrd string, input io.Reader, id string) (string, error) {
 	}
 	defer file.Close()
 	z := gzip.NewWriter(file)
-	budget := workspaceBudget{dst: z, left: guestMemoryMiB << 20}
+	budget := workspaceBudget{dst: z, left: memoryMiB << 20, memoryMiB: memoryMiB}
 	// A fresh staging root avoids following any links in a custom base image's
 	// /work during kernel unpack. Move entries only after checking its contents.
 	base := ".branches-seed-" + id
@@ -207,7 +205,7 @@ cd /work
 				return "", err
 			}
 			if int64(layer.checks.Len()+layer.hashes.Len()) > budget.left {
-				return "", fmt.Errorf("workspace and verification data exceed %d MiB of guest RAM", guestMemoryMiB)
+				return "", fmt.Errorf("workspace and verification data exceed %d MiB of guest RAM", memoryMiB)
 			}
 		}
 	}
