@@ -1,0 +1,24 @@
+#!/bin/busybox sh
+export PATH=/bin
+/bin/busybox --install -s /bin
+mount -t proc proc /proc
+mount -t sysfs sysfs /sys
+mount -t devtmpfs devtmpfs /dev
+exec </dev/ttyAMA0 >/dev/ttyAMA0 2>&1
+stty -echo -icanon -onlcr min 1 time 0
+mkdir -p /work /run
+cd /work || exit 1
+echo AB_READY
+while read -r token payload; do
+    printf '%s' "$payload" | base64 -d > /run/turn.sh || continue
+    /bin/sh /run/turn.sh </dev/null > /run/turn.out 2>&1
+    status=$?
+    if [ "$(wc -c </run/turn.out)" -gt 1048576 ]; then
+        echo 'output exceeded 1 MiB' > /run/turn.out
+        status=125
+    fi
+    printf 'AB_RESULT %s %s ' "$token" "$status"
+    head -c 1048576 /run/turn.out | base64 | tr -d '\n'
+    printf '\n'
+    rm -f /run/turn.sh /run/turn.out
+done
