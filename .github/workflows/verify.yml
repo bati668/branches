@@ -58,9 +58,14 @@ jobs:
       - name: Install QEMU and enable access to the runner's KVM device
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends acl qemu-system-x86 qemu-utils libarchive-tools
-          test -c /dev/kvm
-          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          sudo apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils libarchive-tools
+          printf 'KERNEL=="kvm", OWNER="%s", GROUP="kvm", MODE="0660", OPTIONS+="static_node=kvm"\n' "$(id -un)" |
+            sudo tee /etc/udev/rules.d/99-branches-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+          sudo udevadm settle
+          ls -l /dev/kvm
+          (exec 9<>/dev/kvm)
           qemu-system-x86_64 --version
           lscpu | head -30
       - name: Build the x86 guest and run hardware-backed lifecycle tests
