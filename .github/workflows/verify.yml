@@ -30,7 +30,11 @@ jobs:
           apt-get update
           apt-get install -y --no-install-recommends ca-certificates git curl golang-go gcc libc6-dev libarchive-tools qemu-system-arm qemu-utils
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - run: go build -o branches .
+      - name: Build the CLI with revision metadata
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          git rev-parse --verify HEAD
+          go build -o branches .
       - run: ./branches guest .guest
       - name: Fetch the pinned repair fixture
         run: |
