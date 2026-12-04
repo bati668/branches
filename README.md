@@ -141,7 +141,7 @@ CI checks the Lean theorems, compares model decisions with the production SQLite
 
 ## Measured latency
 
-On one x86 Linux runner, a short call to a restored process took 173 ms at p50 to return a guest result with KVM and 427 ms with TCG. Including checkpoint publication and CLI exit, p50 was 293 ms with KVM and 490 ms with TCG. Both backends ran the same guest and QEMU machine configuration across ten paired trials. [Hardware-backed experiment](RESEARCH.md#2026-12-04--hardware-backed-x86-checkpoints)
+Two AMD x86 Linux CI runs each compared ten pairs of short calls to a restored process using the same guest. KVM returned the result sooner in both runs. Median guest response fell from 427 to 173 ms in the first and from 675 to 549 ms in the second. Including checkpoint publication and CLI exit, median time fell from 490 to 293 ms in the first run and rose from 1,149 to 1,213 ms in the second. [Measurements and p95](RESEARCH.md#2026-12-04--hardware-backed-x86-checkpoints)
 
 With four branches sharing two workers, the time between tool calls changed which policy finished the batch first. At 250 ms between calls, keeping the VM in a session took 2.60 s at p50 and checkpointing each call took 3.91 s. At 750 ms, releasing the worker after each call finished in 4.89 s and keeping it took 5.63 s. [Contention experiment](RESEARCH.md#2026-12-04--four-branches-sharing-two-workers)
 

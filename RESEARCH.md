@@ -17,11 +17,20 @@ On an Ubuntu 24.04 GitHub-hosted runner reporting AMD EPYC 9V74 and QEMU 8.2.2 (
 | Increment and 4 MiB SHA-256 | TCG | 567.69 | 579.87 | 634.23 | 644.19 |
 | Increment and 4 MiB SHA-256 | KVM | 203.82 | 289.19 | 290.00 | 389.04 |
 
-Hardware acceleration reduced median durable-turn latency by 40% for the short call and 54% for the hashing call in this run. Starting a new QEMU process, copying and restoring the image, and publishing durable state still cost hundreds of milliseconds together. These figures cover one host and sequential turns. Security isolation against hostile tenants and distributed placement have separate requirements.
+A repeat on another hosted runner reporting the same AMD EPYC 9V74 model used ten pairs per workload and the CLI diagnostics fix described below. Both backends took longer on this run. [Replication CI job](https://github.com/bati668/branches/actions/runs/47264612258/job/144812075871)
+
+| Workload | Backend | Guest response p50 | Guest response p95 | Durable CLI turn p50 | Durable CLI turn p95 |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Live process increment | TCG | 674.88 | 1921.32 | 1149.39 | 2389.89 |
+| Live process increment | KVM | 548.83 | 1623.21 | 1213.06 | 3043.23 |
+| Increment and 4 MiB SHA-256 | TCG | 1103.57 | 4612.19 | 1442.92 | 6446.13 |
+| Increment and 4 MiB SHA-256 | KVM | 578.01 | 1837.06 | 1018.34 | 2770.04 |
+
+KVM reduced median guest-response time in both workloads on both runs. Median durable time for the short call fell by 40% in the first run and rose by 6% in the repeat. For the hashing call it fell by 54% and 29%, respectively. Host utilization and individual checkpoint I/O stages were not measured, so the cause of the variation is unknown. These figures cover sequential calls on hosted runners. Security isolation against hostile tenants and distributed placement have separate requirements.
 
 **Compatibility and assurance.** Lean proves that a native backend requires active KVM, that x86 resumes require the recorded QEMU version, and that a wrong legacy target or unknown profile is rejected. The Go guard agreed on 432 generated combinations. Removing the accelerator check in a disposable checkout made the comparison fail. A real-VM test changes the recorded version, observes a rejected restore with the original head and checkpoint set intact, then restores the correct version and reads the process counter. On macOS, a store created by the preceding CLI at e0fc8c5 resumed under the new binary, and the preceding binary read a newly created ARM64 store. That binary rejected an x86 store with schema version 2. [Lean model](formal/Restore.lean) · [Restore tests](backend_test.go)
 
-A second Linux runner used an Intel CPU. QEMU warned that the qemu64 model requested an unavailable SVM feature. The guest still returned the correct value and the snapshot committed, but the warning entered the CLI metrics stream and invalidated its JSON. The supervisor now captures QEMU diagnostics and attaches them to failed VM operations. A regression test injects a host warning during a successful turn, parses the entire metrics stream, then forces a launch failure and checks the diagnostic and unchanged head. The CPU model and stored checkpoint format stay compatible.
+An Intel Linux runner exposed a separate issue. QEMU warned that the qemu64 model requested an unavailable SVM feature. The guest still returned the correct value and the snapshot committed, but the warning entered the CLI metrics stream and invalidated its JSON. The supervisor now captures QEMU diagnostics and attaches them to failed VM operations. A regression test injects a host warning during a successful turn, parses the entire metrics stream, then forces a launch failure and checks the diagnostic and unchanged head. The CPU model and stored checkpoint format stay compatible.
 
 During additional amd64 TCG testing on an Apple M1 Max, one initial boot timed out at 60 s. Eighteen fresh stores, a rerun of the full guest suite, and 24 additional fresh stores with serial capture then succeeded. This isolated observation does not establish its cause or a host reliability rate. VM startup errors now identify the relevant QMP or guest-readiness operation.
 
