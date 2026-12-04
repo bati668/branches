@@ -170,7 +170,7 @@ After a successful review, export the candidate's `/work` tree with the receipt 
 tar -tzf accepted.tar.gz
 ```
 
-In Go, call `c.Export(ctx, reviewed, "accepted.tar.gz")`. A stale receipt fails at worker selection. Once selected, the private copy lets an in-flight export finish from that generation even if the named branch moves. The guest streams the archive to a temporary file on the host. The CLI verifies the digest before publishing the destination and preserves existing files. The export leaves the branch head unchanged.
+In Go, call `c.Export(ctx, reviewed, "accepted.tar.gz")`. A stale receipt fails at worker selection. Once selected, the private copy lets an in-flight export finish from that generation even if the named branch moves. The guest streams the archive to a temporary file on the host. The CLI verifies the digest before publishing the destination and preserves existing files. The export leaves the branch head unchanged. For larger exports, set the global `--timeout` in seconds before `export`. [Measured transfer times](RESEARCH.md#2026-12-04--taking-reviewed-source-back-to-the-host)
 
 The archive contains the workspace files and symlink targets. Linux processes, memory and files elsewhere in the guest remain in the VM checkpoint. Because the private VM resumes to run tar, quiesce workspace writers before committing if you need a consistent multi-file build artifact. [Go source review and host rebuild](compiler_test.go)
 
