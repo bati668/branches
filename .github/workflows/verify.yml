@@ -76,4 +76,4 @@ jobs:
         run: |
           go build -o branches .
           ./branches guest --arch amd64 .guest-amd64
-          go test -count=1 -v -run 'Test(X86CheckpointVersion|X86Accelerators|VMLifecycle|InteractiveSession|GoClientReview|WaitForWorker)$' .
+          go test -count=1 -v -run 'Test(X86CheckpointVersion|X86Accelerators|VMDiagnostics|VMLifecycle|InteractiveSession|GoClientReview|WaitForWorker)$' .

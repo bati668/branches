@@ -154,7 +154,17 @@ func supervise(args []string) error {
 	return cmd.Wait()
 }
 
-func withVM(dir, disk string, runtime vmRuntime, resume bool, deadline time.Time, locks []*os.File, fn func(*vm) error) error {
+// Keep launch diagnostics for failures. Successful turns reserve stderr for
+// their JSON metrics, including on hosts where QEMU reports a CPU warning.
+type launchDiagnostics struct{ buf bytes.Buffer }
+
+func (d *launchDiagnostics) Write(p []byte) (int, error) {
+	const limit = 8192
+	d.buf.Write(p[:min(len(p), limit-d.buf.Len())])
+	return len(p), nil
+}
+
+func withVM(dir, disk string, runtime vmRuntime, resume bool, deadline time.Time, locks []*os.File, fn func(*vm) error) (err error) {
 	p, ok := machineFor(runtime.backend)
 	if !ok {
 		return fmt.Errorf("unknown backend %q", runtime.backend)
@@ -183,7 +193,8 @@ func withVM(dir, disk string, runtime vmRuntime, resume bool, deadline time.Time
 		"-chardev", "socket,id=serial,fd=3", "-serial", "chardev:serial", "-chardev", "socket,id=management,fd=4", "-mon", "chardev=management,mode=control")
 	cmd.Dir = dir
 	cmd.ExtraFiles = files
-	cmd.Stderr = os.Stderr
+	var diagnostics launchDiagnostics
+	cmd.Stderr = &diagnostics
 	owner, err := cmd.StdinPipe()
 	if err != nil {
 		return err
@@ -199,6 +210,9 @@ func withVM(dir, disk string, runtime vmRuntime, resume bool, deadline time.Time
 		owner.Close()
 		if !waited {
 			cmd.Wait()
+		}
+		if message := strings.TrimSpace(diagnostics.buf.String()); err != nil && message != "" {
+			err = fmt.Errorf("%w: %s", err, message)
 		}
 	}()
 	if err = serial.SetDeadline(deadline); err != nil {

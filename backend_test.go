@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
@@ -135,4 +136,40 @@ func TestRestoreConformance(t *testing.T) {
 		t.Fatalf("received %d distinct rows", len(seen))
 	}
 	t.Log("432 backend, target, acceleration, version and operation combinations agreed")
+}
+
+func TestVMDiagnostics(t *testing.T) {
+	h := setupVM(t)
+	backend := os.Getenv("BRANCHES_BACKEND")
+	if backend == "" {
+		backend = defaultBackend
+	}
+	p, ok := machineFor(backend)
+	if !ok {
+		t.Fatal(backend)
+	}
+	exe := "qemu-system-" + p.arch
+	real, err := exec.LookPath(exe)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dir := t.TempDir()
+	wrapper := filepath.Join(dir, exe)
+	t.Setenv("BRANCHES_TEST_QEMU", real)
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if err := os.WriteFile(wrapper, []byte("#!/bin/sh\necho 'host CPU feature warning' >&2\nexec \"$BRANCHES_TEST_QEMU\" \"$@\"\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	// step decodes the complete stderr stream as the documented metrics object.
+	h.step(t, "main", 1, 42)
+	before := h.call(t, 0, "head", "main").stdout
+	if err := os.WriteFile(wrapper, []byte("#!/bin/sh\necho 'QEMU launch failed' >&2\nexit 1\n"), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if r := h.call(t, 1, "turn", "--metrics", "main", stepCommand(1)); !strings.Contains(r.stderr, "QEMU launch failed") {
+		t.Fatal(r)
+	}
+	if h.call(t, 0, "head", "main").stdout != before {
+		t.Fatal("failed launch changed the branch")
+	}
 }
