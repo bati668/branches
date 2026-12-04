@@ -16,8 +16,8 @@ import (
 
 const usage = `branches [--store PATH] [--timeout SECONDS] COMMAND
 
-  guest [--cache DIR] OUTPUT           build an offline ARM64 Linux guest
-  init --kernel IMAGE --initrd INITRD [--max-active N]
+  guest [--arch arm64|amd64] [--cache DIR] OUTPUT  build an offline Linux guest
+  init --kernel IMAGE --initrd INITRD [--backend arm64-tcg|amd64-tcg|amd64-kvm] [--max-active N]
   fork PARENT NAME [NAME ...]          create dormant branches
   turn [--wait DURATION] [--stdin] [--metrics] NAME SHELL_COMMAND
                                        run and commit a guest command
@@ -96,25 +96,27 @@ func runCLI(args []string) (int, error) {
 	}
 	if cmd == "guest" {
 		cache := flags.String("cache", "", "verified asset directory")
+		arch := flags.String("arch", "arm64", "guest architecture")
 		if err := flags.Parse(args); err != nil {
 			return 1, err
 		}
 		if flags.NArg() != 1 {
 			return 1, errors.New("guest [--cache DIR] OUTPUT")
 		}
-		return 0, buildGuest(flags.Arg(0), *cache)
+		return 0, buildGuest(flags.Arg(0), *cache, *arch)
 	}
 	if cmd == "init" {
 		kernel := flags.String("kernel", "", "Linux kernel")
 		initrd := flags.String("initrd", "", "initial RAM disk")
 		slots := flags.Int("max-active", 4, "execution slots")
+		backend := flags.String("backend", defaultBackend, "checkpoint runtime")
 		if err := flags.Parse(args); err != nil {
 			return 1, err
 		}
 		if flags.NArg() != 0 {
 			return 1, errors.New("unexpected init arguments")
 		}
-		return 0, initStore(store, *kernel, *initrd, *slots, timeout)
+		return 0, initStore(store, *kernel, *initrd, *backend, *slots, timeout)
 	}
 	db, err := openStore(store, "")
 	if err != nil {

@@ -157,7 +157,8 @@ func qemuRSS() (int, error) {
 		}
 		name := filepath.Base(strings.Join(f[3:], " "))
 		// Linux comm can truncate the executable name to 15 bytes.
-		qemu := name == "qemu-system-aarch64" || (runtime.GOOS == "linux" && name == "qemu-system-aar")
+		qemu := name == "qemu-system-aarch64" || name == "qemu-system-x86_64" ||
+			(runtime.GOOS == "linux" && (name == "qemu-system-aar" || name == "qemu-system-x86"))
 		processes[pid] = proc{parent, rss, qemu}
 	}
 	total := 0

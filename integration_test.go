@@ -63,13 +63,22 @@ func setupVM(t *testing.T) harness {
 	if guest == "" {
 		t.Skip("set BRANCHES_GUEST to exercise QEMU")
 	}
+	backend := os.Getenv("BRANCHES_BACKEND")
+	if backend == "" {
+		backend = defaultBackend
+	}
+	return setupVMFor(t, guest, backend)
+}
+
+func setupVMFor(t *testing.T, guest, backend string) harness {
+	t.Helper()
 	dir := t.TempDir()
 	h := harness{bin: filepath.Join(dir, "branches"), dir: filepath.Join(dir, "store")}
 	if b, err := exec.Command("go", "build", "-o", h.bin, ".").CombinedOutput(); err != nil {
 		t.Fatalf("build: %v: %s", err, b)
 	}
 	start := time.Now()
-	h.call(t, 0, "init", "--kernel", filepath.Join(guest, "Image"), "--initrd", filepath.Join(guest, "initrd.gz"), "--max-active", "2")
+	h.call(t, 0, "init", "--backend", backend, "--kernel", filepath.Join(guest, "Image"), "--initrd", filepath.Join(guest, "initrd.gz"), "--max-active", "2")
 	h.initMS = millis(start)
 	h.call(t, 0, "turn", "main", counter)
 	return h

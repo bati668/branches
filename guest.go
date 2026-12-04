@@ -19,9 +19,14 @@ var initScript []byte
 
 type guestAsset struct{ name, path, sha string }
 
-var guestAssets = []guestAsset{
+var arm64Assets = []guestAsset{
 	{"kernel", "releases/aarch64/netboot/vmlinuz-virt", "ebf299aa6829b15166008db24b076ac0a8b3e778c72ed66be488742aaf05d741"},
 	{"busybox.apk", "main/aarch64/busybox-static-1.37.0-r21.apk", "0abd6363fa000084690b08e3df5500c3ea890a641d6807666c06ad2b0fa60541"},
+}
+
+var amd64Assets = []guestAsset{
+	{"amd64-kernel", "releases/x86_64/netboot/vmlinuz-virt", "8ce908a8cb28d55adcacacf8a16609fa400e07a8826f0084ae5b13b8cb91b9ab"},
+	{"amd64-busybox.apk", "main/x86_64/busybox-static-1.37.0-r21.apk", "e2a8dd5f0d83411b35cb0d6940e160d43060e8687379757ef9f7ad610955f99b"},
 }
 
 func asset(cache string, a guestAsset) (string, error) {
@@ -93,7 +98,15 @@ func initRAMFS(busybox []byte) ([]byte, error) {
 	}
 	return out.Bytes(), nil
 }
-func buildGuest(output, cache string) error {
+func buildGuest(output, cache, arch string) error {
+	assets := arm64Assets
+	switch arch {
+	case "arm64":
+	case "amd64":
+		assets = amd64Assets
+	default:
+		return fmt.Errorf("unsupported guest architecture %q", arch)
+	}
 	if cache == "" {
 		dir, err := os.MkdirTemp("", "branches-assets-")
 		if err != nil {
@@ -105,32 +118,34 @@ func buildGuest(output, cache string) error {
 	if err := os.MkdirAll(cache, 0755); err != nil {
 		return err
 	}
-	for _, a := range guestAssets {
+	for _, a := range assets {
 		if _, err := asset(cache, a); err != nil {
 			return err
 		}
 	}
-	kernel, err := os.ReadFile(filepath.Join(cache, "kernel"))
+	image, err := os.ReadFile(filepath.Join(cache, assets[0].name))
 	if err != nil {
 		return err
 	}
-	if len(kernel) < 16 {
-		return errors.New("invalid kernel header")
+	if arch == "arm64" {
+		if len(image) < 16 {
+			return errors.New("invalid kernel header")
+		}
+		offset, size := uint64(binary.LittleEndian.Uint32(image[8:])), uint64(binary.LittleEndian.Uint32(image[12:]))
+		if offset+size > uint64(len(image)) {
+			return errors.New("invalid kernel payload length")
+		}
+		z, err := gzip.NewReader(bytes.NewReader(image[offset : offset+size]))
+		if err != nil {
+			return err
+		}
+		image, err = io.ReadAll(z)
+		z.Close()
+		if err != nil {
+			return err
+		}
 	}
-	offset, size := uint64(binary.LittleEndian.Uint32(kernel[8:])), uint64(binary.LittleEndian.Uint32(kernel[12:]))
-	if offset+size > uint64(len(kernel)) {
-		return errors.New("invalid kernel payload length")
-	}
-	z, err := gzip.NewReader(bytes.NewReader(kernel[offset : offset+size]))
-	if err != nil {
-		return err
-	}
-	image, err := io.ReadAll(z)
-	z.Close()
-	if err != nil {
-		return err
-	}
-	busybox, err := exec.Command("bsdtar", "-xOf", filepath.Join(cache, "busybox.apk"), "bin/busybox.static").Output()
+	busybox, err := exec.Command("bsdtar", "-xOf", filepath.Join(cache, assets[1].name), "bin/busybox.static").Output()
 	if err != nil {
 		return fmt.Errorf("extract busybox: %w", err)
 	}

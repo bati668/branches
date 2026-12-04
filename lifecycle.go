@@ -23,7 +23,11 @@ func syncPath(path string) error {
 	defer f.Close()
 	return f.Sync()
 }
-func initStore(dir, kernel, initrd string, slots int, timeout time.Duration) error {
+func initStore(dir, kernel, initrd, backend string, slots int, timeout time.Duration) error {
+	if _, ok := machineFor(backend); !ok {
+		return fmt.Errorf("unknown backend %q", backend)
+	}
+	profile := vmRuntime{backend: backend}
 	if kernel == "" || initrd == "" || slots < 1 || slots > 256 {
 		return errors.New("init requires --kernel, --initrd and 1…256 execution slots")
 	}
@@ -58,7 +62,8 @@ func initStore(dir, kernel, initrd string, slots int, timeout time.Duration) err
 	if err := runTool("qemu-img", "create", "-q", "-f", "qcow2", filepath.Join(staging, image), "32M"); err != nil {
 		return err
 	}
-	if err := withVM(staging, image, false, time.Now().Add(timeout), nil, func(v *vm) error {
+	if err := withVM(staging, image, profile, false, time.Now().Add(timeout), nil, func(v *vm) error {
+		profile.version = v.observed.version
 		if err := v.simple("stop"); err != nil {
 			return err
 		}
@@ -80,6 +85,10 @@ func initStore(dir, kernel, initrd string, slots int, timeout time.Duration) err
 	}
 	db, err := openStore(staging, image)
 	if err != nil {
+		return err
+	}
+	if err = saveRuntime(db, profile); err != nil {
+		db.Close()
 		return err
 	}
 	if err = db.Close(); err != nil {
@@ -246,6 +255,10 @@ func editWorkspace(dir string, db *sql.DB, name string, deadline time.Time, wait
 			os.Remove(target)
 		}
 	}()
+	profile, err := loadRuntime(db)
+	if err != nil {
+		return nil, err
+	}
 	flag := "--reflink=auto"
 	if runtime.GOOS == "darwin" {
 		flag = "-c"
@@ -254,7 +267,7 @@ func editWorkspace(dir string, db *sql.DB, name string, deadline time.Time, wait
 		return nil, err
 	}
 	var publish bool
-	err = withVM(dir, image, true, deadline, []*os.File{slot, lock}, func(v *vm) error {
+	err = withVM(dir, image, profile, true, deadline, []*os.File{slot, lock}, func(v *vm) error {
 		var err error
 		publish, err = work(v)
 		if err != nil || !publish {

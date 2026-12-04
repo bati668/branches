@@ -48,3 +48,27 @@ jobs:
           BRANCHES_LOAD_GAPS: 0s
           BRANCHES_LOAD_WAIT: 20s
         run: BRANCHES_REPAIR_REPO="$RUNNER_TEMP/readlinkf" go test -count=1 -v ./...
+
+  kvm:
+    name: x86 microVM snapshots on KVM
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Install QEMU and enable access to the runner's KVM device
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends acl qemu-system-x86 qemu-utils libarchive-tools
+          test -c /dev/kvm
+          sudo setfacl -m "u:$(id -un):rw" /dev/kvm
+          qemu-system-x86_64 --version
+          lscpu | head -30
+      - name: Build the x86 guest and run hardware-backed lifecycle tests
+        env:
+          BRANCHES_BACKEND: amd64-kvm
+          BRANCHES_GUEST: .guest-amd64
+          BRANCHES_X86_PAIRS: '10'
+        run: |
+          go build -o branches .
+          ./branches guest --arch amd64 .guest-amd64
+          go test -count=1 -v -run 'Test(X86CheckpointVersion|X86Accelerators|VMLifecycle|InteractiveSession|GoClientReview|WaitForWorker)$' .

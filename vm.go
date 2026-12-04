@@ -45,10 +45,11 @@ func channel() (net.Conn, *os.File, error) {
 }
 
 type vm struct {
-	serial net.Conn
-	lines  *bufio.Scanner
-	enc    *json.Encoder
-	dec    *json.Decoder
+	serial   net.Conn
+	lines    *bufio.Scanner
+	enc      *json.Encoder
+	dec      *json.Decoder
+	observed observedVM
 }
 
 func (v *vm) qmp(cmd string, args map[string]string) (json.RawMessage, error) {
@@ -130,14 +131,18 @@ func (v *vm) execute(command string) (int, []byte, error) {
 // The supervisor owns QEMU and inherits the active locks. EOF from the CLI
 // kills QEMU even if the CLI was terminated with SIGKILL.
 func supervise(args []string) error {
-	if len(args) < 2 {
+	if len(args) < 3 {
 		return errors.New("invalid supervisor invocation")
 	}
 	n, err := strconv.Atoi(args[0])
 	if err != nil || (n != 2 && n != 4) {
 		return errors.New("invalid descriptor count")
 	}
-	cmd := exec.Command("qemu-system-aarch64", args[1:]...)
+	profile, ok := machineFor(args[1])
+	if !ok {
+		return errors.New("unknown supervisor backend")
+	}
+	cmd := exec.Command("qemu-system-"+profile.arch, args[2:]...)
 	cmd.Stderr = os.Stderr
 	for i := 0; i < n; i++ {
 		cmd.ExtraFiles = append(cmd.ExtraFiles, os.NewFile(uintptr(i+3), "qemu"))
@@ -149,7 +154,11 @@ func supervise(args []string) error {
 	return cmd.Wait()
 }
 
-func withVM(dir, disk string, resume bool, deadline time.Time, locks []*os.File, fn func(*vm) error) error {
+func withVM(dir, disk string, runtime vmRuntime, resume bool, deadline time.Time, locks []*os.File, fn func(*vm) error) error {
+	p, ok := machineFor(runtime.backend)
+	if !ok {
+		return fmt.Errorf("unknown backend %q", runtime.backend)
+	}
 	serial, sfd, err := channel()
 	if err != nil {
 		return err
@@ -167,10 +176,10 @@ func withVM(dir, disk string, resume bool, deadline time.Time, locks []*os.File,
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(exe, "_supervise", strconv.Itoa(len(files)), "-machine", "virt-9.1,gic-version=2", "-accel", "tcg",
-		"-cpu", "cortex-a72", "-m", "192M", "-smp", "1", "-nodefaults", "-display", "none", "-nic", "none", "-no-reboot", "-S",
-		"-kernel", "Image", "-initrd", "initrd.gz", "-append", "console=ttyAMA0 quiet panic=-1 rdinit=/init",
-		"-drive", "if=none,id=state,format=qcow2,file="+disk, "-device", "virtio-blk-device,drive=state",
+	cmd := exec.Command(exe, "_supervise", strconv.Itoa(len(files)), runtime.backend, "-machine", p.machine, "-accel", p.accel,
+		"-cpu", p.cpu, "-m", "192M", "-smp", "1", "-nodefaults", "-display", "none", "-nic", "none", "-no-reboot", "-S",
+		"-kernel", "Image", "-initrd", "initrd.gz", "-append", "console="+p.console+" quiet panic=-1 rdinit=/init",
+		"-drive", "if=none,id=state,format=qcow2,file="+disk, "-device", p.block+",drive=state",
 		"-chardev", "socket,id=serial,fd=3", "-serial", "chardev:serial", "-chardev", "socket,id=management,fd=4", "-mon", "chardev=management,mode=control")
 	cmd.Dir = dir
 	cmd.ExtraFiles = files
@@ -198,17 +207,36 @@ func withVM(dir, disk string, resume bool, deadline time.Time, locks []*os.File,
 	if err = monitor.SetDeadline(deadline); err != nil {
 		return err
 	}
-	v := vm{serial, bufio.NewScanner(serial), json.NewEncoder(monitor), json.NewDecoder(monitor)}
+	v := vm{serial: serial, lines: bufio.NewScanner(serial), enc: json.NewEncoder(monitor), dec: json.NewDecoder(monitor)}
 	v.lines.Buffer(make([]byte, 4096), 2<<20)
-	var hello map[string]json.RawMessage
+	var hello struct {
+		QMP *struct {
+			Version struct {
+				Qemu    struct{ Major, Minor, Micro int }
+				Package string
+			}
+		}
+	}
 	if err = v.dec.Decode(&hello); err != nil {
 		return err
 	}
-	if hello["QMP"] == nil {
+	if hello.QMP == nil || hello.QMP.Version.Qemu.Major < 1 {
 		return errors.New("invalid QMP greeting")
 	}
 	if err = v.simple("qmp_capabilities"); err != nil {
 		return err
+	}
+	build := hello.QMP.Version
+	version := fmt.Sprintf("%d.%d.%d", build.Qemu.Major, build.Qemu.Minor, build.Qemu.Micro)
+	if build.Package != "" {
+		version += " " + build.Package
+	}
+	v.observed, err = v.observe(version)
+	if err != nil {
+		return err
+	}
+	if !runtime.accepts(v.observed, resume) {
+		return fmt.Errorf("incompatible VM for %s (saved QEMU %q, observed %s QEMU %q KVM enabled=%t)", runtime.backend, runtime.version, v.observed.arch, v.observed.version, v.observed.kvm)
 	}
 	if resume {
 		if err = v.snapshot("loadvm branch"); err != nil {

@@ -77,14 +77,14 @@ func prepareSchema(db *sql.DB, image string) error {
 	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if version == 1 && image == "" {
+	if (version == 1 || version == 2) && image == "" {
 		return nil
 	}
 	return transaction(db, func(tx *sql.Tx) error {
 		if err := tx.QueryRow("PRAGMA user_version").Scan(&version); err != nil {
 			return err
 		}
-		if version == 1 && image == "" {
+		if (version == 1 || version == 2) && image == "" {
 			return nil
 		}
 		if version != 0 {
