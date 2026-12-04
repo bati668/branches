@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"strings"
 	"testing"
 )
 
@@ -54,7 +55,7 @@ test "$(readlinkf_posix chain/link40)" = "$expected" &&
 test "$(readlinkf_readlink chain/link40)" = "$expected" &&
 ! readlinkf_posix chain/link41 >/dev/null`
 	h.call(t, 1, "turn", "main", regression)
-	h.call(t, 0, "fork", "main", "limit-only", "upstream")
+	h.call(t, 0, "fork", "main", "limit-only", "upstream", "sdk-parent")
 	h.call(t, 0, "turn", "limit-only", "sed -i 's/max_symlinks=10/max_symlinks=40/g' repo/readlinkf.sh")
 	h.call(t, 1, "turn", "limit-only", regression)
 	blob := git("show", fixed+":readlinkf.sh")
@@ -67,4 +68,19 @@ test "$(readlinkf_readlink chain/link40)" = "$expected" &&
 	h.call(t, 0, "turn", "main", check)
 	h.step(t, "main", 0, 41)
 	t.Logf("imported %d archive bytes; original and limit-only failed; adopted upstream tree and live counter", len(archive))
+
+	// Replay the two candidates through a separately compiled, CGO-free Go app.
+	h.stdin(t, "sdk-parent", "cat > upstream-readlinkf.sh", blob)
+	runner := buildReviewConsumer(t)
+	cmd := exec.Command(runner, "-bin", h.bin, "-store", h.dir, "-parent", "sdk-parent", "-test", regression,
+		"sed -i 's/max_symlinks=10/max_symlinks=40/g' repo/readlinkf.sh",
+		"cp upstream-readlinkf.sh repo/readlinkf.sh")
+	out, err := cmd.CombinedOutput()
+	if err != nil || !strings.Contains(string(out), "candidate 1 rejected") || !strings.Contains(string(out), "adopted candidate 2") {
+		t.Fatalf("external Go repair: %v\n%s", err, out)
+	}
+	h.call(t, 0, "gc")
+	h.call(t, 0, "turn", "sdk-parent", check)
+	h.step(t, "sdk-parent", 0, 41)
+	t.Log("external Go module rejected the limit-only edit and adopted the upstream digest and live counter")
 }

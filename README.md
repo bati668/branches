@@ -28,6 +28,39 @@ review=$(jq -er .receipt review.json)
 
 Use the receipt emitted by the successful test. A later `head` lookup can identify a generation that nobody tested. A receipt identifies local state and conveys no access rights or certification of test coverage.
 
+## Use Branches from a Go app
+
+After initializing a store, run the example repair client. It forks both candidates, runs each edit and its test in a private VM, and adopts the first passing generation. The example removes its candidate names after adoption.
+
+```sh
+go run ./examples/review -bin ./branches -store .branches \
+  -test 'test "$(cat answer)" = 42' 'echo 41 > answer' 'echo 42 > answer'
+```
+
+In your Go module, run `go get github.com/bati668/branches/client@main` and import `github.com/bati668/branches/client`. The client uses the Go standard library and runs the local CLI as a child process. An application can build with `CGO_ENABLED=0`. Install the Branches CLI and QEMU on the execution host.
+
+```go
+func apply(ctx context.Context, c client.Client, candidate string) error {
+    if err := c.Fork(ctx, "main", candidate); err != nil {
+        return err
+    }
+    reviewed, err := c.Review(ctx, candidate, func(vm *client.Session) error {
+        if _, err := vm.Exec("printf 42 > answer"); err != nil {
+            return err
+        }
+        _, err := vm.Exec(`test "$(cat answer)" = 42`)
+        return err
+    })
+    if err != nil {
+        return err
+    }
+    _, err = c.Adopt(ctx, "main", reviewed)
+    return err
+}
+```
+
+Use `client.Client{Binary: "./branches", Store: ".branches"}` for a local build. `Exec` returns combined stdout and stderr as bytes. A nonzero guest status, a callback error or a callback panic discards tentative changes before commit. You can JSON-encode `client.Review` for a later approval and pass it back to `Adopt`, which checks both generations again. If `errors.Is(err, client.ErrCommitUnconfirmed)` after a review, the client sent or attempted commit and did not receive a usable receipt. Inspect the branch before deciding whether to execute the changes again. [Runnable client](examples/review/main.go) · [Public API](client)
+
 ## Inspect, edit and test in one VM
 
 Use `session` when the next tool call depends on the previous result. Each line on stdin is a JSON request. Each completed command emits one JSON line on stdout, so a client can read the result and decide what to send next. The VM shares files and live processes across calls. Each call starts a fresh shell in the guest's working directory.
@@ -86,7 +119,7 @@ Existing stores migrate on first open. Their existing branches retain their data
 ## Verify a change
 
 ```sh
-BRANCHES_LEAN=1 go test -count=1 -v -run Conformance .  # lean on PATH, version pinned in lean-toolchain
+BRANCHES_LEAN=1 go test -count=1 -v -run Conformance ./...  # lean on PATH, version pinned in lean-toolchain
 BRANCHES_GUEST=.guest go test -count=1 -v -run 'Test(VMLifecycle|InteractiveSession|SessionAdmission|WaitForWorker)' .
 ```
 

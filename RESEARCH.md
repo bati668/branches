@@ -1,5 +1,23 @@
 # Research log
 
+## 2026-12-04 · Reviewing a repair from an external Go application
+
+**Integration question.** Can a code-repair service use Branches without linking QEMU or SQLite, and can it hand a tested candidate to a later approver without looking up a newer head? Modal documents a Go client for running sandbox processes. Here the unit returned to the application is a committed branch generation. The client runs the local CLI with argument arrays, and the host application can cancel that process through a Go context. [Modal Go example](https://modal.com/docs/guide/sandbox-spawn) · [Go process API](https://pkg.go.dev/os/exec#CommandContext)
+
+**Failure experiment.** Guest output arrives before the checkpoint is durable. Returning it to a callback and trusting the callback's final error alone would allow an ignored command failure to authorize publication. The Go client remembers the first execution failure. It returns a generation only after the callback approved a nonempty sequence of successful commands and the CLI acknowledged the commit. A dropped acknowledgement produces `ErrCommitUnconfirmed`; the library never synthesizes a receipt from the current head or retries the mutation.
+
+Lean proves that a failed command at any position blocks the commit request, gives the condition for returning a particular acknowledged receipt, and proves receipt absence on acknowledgement loss. An independent subprocess peer records the commit requests made by the public SDK. Sixty traces vary zero to three command outcomes, callback approval and acknowledgement delivery. The peer deliberately accepts commit even after a command failed, so the comparison detects a client that relies entirely on the CLI to veto it. Removing the ignored-command-error guard in a disposable checkout caused the conformance test to fail on a one-command trace with a failed command and an approving callback. These theorems model the review decision and a decoded acknowledgement. OS process cleanup, pipe decoding, QEMU and storage durability have separate runtime tests. [Lean model](formal/Review.lean) · [60-trace comparison](client/model_test.go)
+
+**External consumer.** The test builds the runnable repair client in a different Go module with CGO disabled, an empty module cache and network module fetching disabled, using the local checkout as its Branches dependency. Against the historical readlinkf fixture, the runner first tests a numerical-limit-only fix, then the upstream fix. The first test fails. The runner adopts the second candidate, removes the candidate names and recovers the upstream file digest and the parent's live counter after garbage collection. A second test returns an application veto, panics, ignores a nonzero guest status, cancels a running guest and attempts adoption with stale parent or candidate generations. It also round-trips a valid review through JSON before adoption. [Application](examples/review/main.go) · [Fixture replay](repair_test.go) · [Runtime checks](client_integration_test.go)
+
+```sh
+BRANCHES_LEAN=1 go test -count=1 -v -run TestReviewConformance ./client
+BRANCHES_GUEST=.guest go test -race -count=1 -v -run 'TestGoClientReview|TestExternalGoConsumer' .
+BRANCHES_GUEST=.guest BRANCHES_REPAIR_REPO=/tmp/readlinkf go test -count=1 -v -run TestUpstreamRepair .
+```
+
+The app still needs a compatible CLI and QEMU on its execution host. This exercise establishes consumption by independent Go code and correctness on a real repository fixture. Third-party production adoption and distributed execution remain unmeasured.
+
 ## 2026-12-04 · Four branches sharing two workers
 
 **Question.** How long can a tool runner keep a VM between calls before that choice slows the other branches? Knative Serving documents a hard concurrency limit with buffering for excess requests. Branches exposes a single-host worker limit and lets the caller choose the checkpoint boundary. The experiment compares two execution policies within Branches. [Knative concurrency](https://knative.dev/docs/serving/autoscaling/concurrency/)
