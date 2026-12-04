@@ -1,6 +1,7 @@
 package main
 
 import (
+	"bufio"
 	"bytes"
 	"context"
 	"encoding/base64"
@@ -8,6 +9,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"strconv"
@@ -36,6 +38,39 @@ func TestSessionConformance(t *testing.T) {
 		t.Fatal("missing model transitions")
 	}
 	t.Log("20 session transitions agreed")
+}
+
+// Give the worker a valid guest result but make QEMU reject restoration.
+// A caller must not see provisional bytes as the result of an isolated trial.
+func TestTrialRestoreFailure(t *testing.T) {
+	serial, guest := net.Pipe()
+	defer serial.Close()
+	defer guest.Close()
+	if err := serial.SetDeadline(time.Now().Add(2 * time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		line, err := bufio.NewReader(guest).ReadString('\n')
+		if err == nil {
+			token, _, _ := strings.Cut(line, " ")
+			_, err = fmt.Fprintf(guest, "AB_RESULT %s 0 b2s=\n", token)
+		}
+		done <- err
+	}()
+	replies := strings.NewReader(`{"return":{}} {"return":"fixture: failed to restore checkpoint"}`)
+	var sent bytes.Buffer
+	v := vm{serial: serial, lines: bufio.NewScanner(serial), enc: json.NewEncoder(&sent), dec: json.NewDecoder(replies)}
+	_, data, err := v.trial("echo ok", false)
+	if err == nil || !strings.Contains(err.Error(), "failed to restore") || data != nil || v.pausedAtCheckpoint {
+		t.Fatalf("failed restore returned output or a usable checkpoint: %q %v", data, err)
+	}
+	if !strings.Contains(sent.String(), "loadvm branch") {
+		t.Fatal("missing restore request")
+	}
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
 }
 
 type sessionReply struct {
@@ -362,11 +397,37 @@ func TestTrialLatency(t *testing.T) {
 		}
 	}
 	h.step(t, "main", 0, 41)
+	// A previously edited workspace needs one private save before its first
+	// trial. Time that path separately from the entry-checkpoint batches.
+	var afterEdit, repeat, commit []float64
+	for range n {
+		h.call(t, 0, "fork", "main", "prepared")
+		c := startSession(t, h, "prepared", 60)
+		c.exec(t, stepCommand(1), "42\n", 0)
+		at := time.Now()
+		c.check(t, "trial", stepCommand(8), "50\n", 0)
+		afterEdit = append(afterEdit, millis(at))
+		at = time.Now()
+		c.check(t, "trial", stepCommand(8), "50\n", 0)
+		repeat = append(repeat, millis(at))
+		at = time.Now()
+		c.send(t, "commit")
+		receipt := c.reply(t).Receipt
+		c.wait(t, 0)
+		commit = append(commit, millis(at))
+		if receipt != h.call(t, 0, "head", "prepared").stdout {
+			t.Fatal("wrong prepared receipt")
+		}
+		h.step(t, "prepared", 0, 42)
+		h.call(t, 0, "drop", "prepared")
+		h.call(t, 0, "gc")
+	}
 	for _, phase := range []struct {
 		name string
 		ms   []float64
 	}{{"fresh_batch", fresh}, {"trial_batch", grouped}, {"first_trial", first},
-		{"subsequent_trial", warm}, {"abort_and_exit", exit}} {
+		{"subsequent_trial", warm}, {"abort_and_exit", exit}, {"first_after_edit", afterEdit},
+		{"repeat_after_edit", repeat}, {"commit_after_trial", commit}} {
 		p50, p95 := quantiles(phase.ms)
 		t.Logf("trial phase=%s n=%d p50_ms=%.2f p95_ms=%.2f", phase.name, len(phase.ms), p50, p95)
 	}

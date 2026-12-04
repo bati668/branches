@@ -21,7 +21,7 @@ const usage = `branches [--store PATH] [--timeout SECONDS] COMMAND
   fork PARENT NAME [NAME ...]          create dormant branches
   turn [--wait DURATION] [--stdin] [--metrics] NAME SHELL_COMMAND
                                        run and commit a guest command
-  session [--wait DURATION] NAME       run interactive JSON commands in one VM
+  session [--wait DURATION] NAME       send JSON exec, trial, commit or abort requests to one VM
   adopt PARENT CHILD --at RECEIPT      adopt a reviewed checkpoint
   info | head NAME | list | drop NAME ... | gc`
 
